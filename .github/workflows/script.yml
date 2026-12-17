@@ -6,30 +6,23 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: news-monitor
-  cancel-in-progress: true
-
 jobs:
   monitor:
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
     steps:
-      - name: Download repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configure Python
-        uses: actions/setup-python@v5
+      - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install WebSocket
-        run: pip install websockets
-
-      - name: Launch NEWS BOT
+      - name: Launch bot
         env:
           ROIC_API_KEY: ${{ secrets.ROIC_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -u script.py
+        run: |
+          pip install --quiet websockets
+          python -u script.py
