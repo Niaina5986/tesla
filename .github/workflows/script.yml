@@ -2,8 +2,6 @@ name: NEWS MONITOR
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 */6 * * *"
 
 permissions:
   contents: read
@@ -15,21 +13,21 @@ concurrency:
 jobs:
   monitor:
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    timeout-minutes: 120
 
     steps:
-      - name: Checkout
+      - name: Download repository
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Configure Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Install dependencies
+      - name: Install WebSocket
         run: pip install websockets
 
-      - name: Start news monitor
+      - name: Launch NEWS BOT
         env:
           ROIC_API_KEY: ${{ secrets.ROIC_API_KEY }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
