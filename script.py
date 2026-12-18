@@ -1,18 +1,19 @@
 import os
-import json
-import time
 import re
+import json
 import urllib.parse
 import urllib.request
 import urllib.error
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-# ==========================================
+#
+==========================================
 
-CONFIGURATION
+1. CONFIGURATION
 
-# ==========================================
+#
+==========================================
 
 MARKETAUX_API_KEY = os.getenv("MARKETAUX_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
@@ -22,7 +23,6 @@ API_URL = "https://api.marketaux.com/v1/news/all"
 TELEGRAM_URL = "https://api.telegram.org/bot"
 
 LIMIT = 3
-POLL_INTERVAL = 3600
 MADAGASCAR_TZ = ZoneInfo("Indian/Antananarivo")
 
 CURRENCIES = [
@@ -30,11 +30,13 @@ CURRENCIES = [
 "CHF", "CAD", "AUD", "NZD"
 ]
 
-# ==========================================
+#
+==========================================
 
-VERIFICATION
+2. VERIFICATION DES SECRETS
 
-# ==========================================
+#
+==========================================
 
 def check_config():
 missing = []
@@ -53,14 +55,15 @@ if missing:
         "Secrets GitHub manquants : " + ", ".join(missing)
     )
 
-# ==========================================
+#
+==========================================
 
-TELEGRAM
+3. ENVOI TELEGRAM
 
-# ==========================================
+#
+==========================================
 
 def telegram_send(message):
-
 url = TELEGRAM_URL + TELEGRAM_BOT_TOKEN + "/sendMessage"
 
 payload = {
@@ -79,10 +82,12 @@ request = urllib.request.Request(
 
 try:
     with urllib.request.urlopen(request, timeout=30) as response:
-        result = json.loads(response.read().decode("utf-8"))
+        result = json.loads(
+            response.read().decode("utf-8")
+        )
 
         if not result.get("ok"):
-            print("[TELEGRAM] Erreur :", result)
+            print("[TELEGRAM] Erreur API")
 
         return result.get("ok", False)
 
@@ -91,7 +96,6 @@ except Exception as error:
     return False
 
 def telegram_long_message(message):
-# Telegram limite un message à environ 4096 caractères.
 max_length = 3800
 
 while len(message) > max_length:
@@ -106,57 +110,66 @@ while len(message) > max_length:
 if message:
     telegram_send(message)
 
-# ==========================================
+#
+==========================================
 
-MARKET AUX API
+4. RECUPERATION DES ACTUALITES MARKETAUX
 
-# ==========================================
+#
+==========================================
 
 def get_news():
-
-now = datetime.now(timezone.utc)
-
-# Fenêtre de récupération : dernières 60 minutes.
-published_after = (
-    now - timedelta(minutes=60)
-).strftime("%Y-%m-%dT%H:%M")
-
 params = {
-    "api_token": MARKETAUX_API_KEY,
-    "limit": LIMIT,
-    "language": "en,fr",
-    "published_after": published_after,
-    "group_similar": "true"
+"api_token": MARKETAUX_API_KEY,
+"limit": LIMIT,
+"language": "en,fr",
+"group_similar": "true"
 }
 
 url = API_URL + "?" + urllib.parse.urlencode(params)
 
 request = urllib.request.Request(
     url,
-    headers={"User-Agent": "MarketauxTelegramMonitor/1.0"}
+    headers={
+        "User-Agent": "MarketauxTelegramMonitor/1.0"
+    }
 )
 
-with urllib.request.urlopen(request, timeout=40) as response:
-    result = json.loads(response.read().decode("utf-8"))
+try:
+    with urllib.request.urlopen(request, timeout=40) as response:
+        result = json.loads(
+            response.read().decode("utf-8")
+        )
 
-if not isinstance(result, dict):
-    raise ValueError("Réponse API invalide")
+    if not isinstance(result, dict):
+        raise ValueError("Réponse API invalide")
 
-if "error" in result:
-    raise RuntimeError(str(result["error"]))
+    if result.get("error"):
+        raise RuntimeError(str(result["error"]))
 
-return result.get("data", [])
+    return result.get("data", [])
 
-# ==========================================
+except urllib.error.HTTPError as error:
+    print("[MARKETAUX HTTP]", error.code)
 
-DATE
+    try:
+        print(error.read().decode("utf-8")[:1000])
+    except Exception:
+        pass
 
-# ==========================================
+    raise
+
+#
+==========================================
+
+5. CONVERSION DATE ET HEURE
+
+#
+==========================================
 
 def format_date(date_string):
-
 if not date_string:
-    return "Date inconnue"
+return "Date inconnue"
 
 try:
     date = datetime.fromisoformat(
@@ -170,42 +183,53 @@ try:
     local_date = utc_date.astimezone(MADAGASCAR_TZ)
 
     return (
-        f"UTC : {utc_date.strftime('%d/%m/%Y %H:%M:%S')}\n"
-        f"Madagascar : {local_date.strftime('%d/%m/%Y %H:%M:%S')}"
+        "UTC : "
+        + utc_date.strftime("%d/%m/%Y %H:%M:%S")
+        + "\nMadagascar : "
+        + local_date.strftime("%d/%m/%Y %H:%M:%S")
     )
 
 except Exception:
     return date_string
 
-# ==========================================
+#
+==========================================
 
-DEVISES ET PAIRES
+6. DETECTION DES DEVISES
 
-# ==========================================
+#
+==========================================
 
 def find_currencies(text):
-
 found = set()
-
 upper_text = text.upper()
 
 for currency in CURRENCIES:
-    pattern = r"\b" + currency + r"\b"
+    pattern = r"\b" + re.escape(currency) + r"\b"
 
     if re.search(pattern, upper_text):
         found.add(currency)
 
 return sorted(found)
 
-def find_explicit_pairs(text):
+#
+==========================================
 
+7. DETECTION DES PAIRES EXPLICITES
+
+#
+==========================================
+
+def find_explicit_pairs(text):
 upper_text = text.upper()
+
+currency_pattern = "|".join(CURRENCIES)
 
 pattern = (
     r"\b("
-    + "|".join(CURRENCIES)
+    + currency_pattern
     + r")\s*[/\-]\s*("
-    + "|".join(CURRENCIES)
+    + currency_pattern
     + r")\b"
 )
 
@@ -217,8 +241,15 @@ return sorted(set(
     if first != second
 ))
 
-def candidate_pairs(currencies):
+#
+==========================================
 
+8. GENERATION DES PAIRES CANDIDATES
+
+#
+==========================================
+
+def candidate_pairs(currencies):
 candidates = []
 
 for first in currencies:
@@ -228,14 +259,13 @@ for first in currencies:
 
 return candidates[:20]
 
-# ==========================================
+==========================================
 
-FORMAT NEWS
+9. FORMATAGE DES ACTUALITES
 
-# ==========================================
+==========================================
 
 def format_news(news):
-
 title = news.get("title") or "Sans titre"
 description = news.get("description") or ""
 snippet = news.get("snippet") or ""
@@ -243,7 +273,7 @@ snippet = news.get("snippet") or ""
 published = news.get("published_at")
 source = news.get("source") or "Source inconnue"
 
-uuid = news.get("uuid") or "ID indisponible"
+news_id = news.get("uuid") or "ID indisponible"
 article_url = news.get("url") or ""
 
 full_text = " ".join([
@@ -260,7 +290,6 @@ entities = news.get("entities") or []
 entity_lines = []
 
 for entity in entities[:10]:
-
     symbol = entity.get("symbol") or "?"
     name = entity.get("name") or "Inconnu"
     entity_type = entity.get("type") or "Inconnu"
@@ -269,17 +298,15 @@ for entity in entities[:10]:
         f"• {name} ({symbol}) — {entity_type}"
     )
 
-if not entity_lines:
-    entity_text = "Aucune entité identifiée."
-else:
+if entity_lines:
     entity_text = "\n".join(entity_lines)
+else:
+    entity_text = "Aucune entité identifiée."
 
 if currencies:
     currency_text = ", ".join(currencies)
     candidates = candidate_pairs(currencies)
-
     candidate_text = ", ".join(candidates)
-
 else:
     currency_text = "Aucune devise détectée."
     candidate_text = "Aucune paire candidate."
@@ -299,7 +326,7 @@ message = f"""
 📝 DESCRIPTION
 {description or "Non fournie."}
 
-📄 EXTRAIT DISPONIBLE
+📄 EXTRAIT
 {snippet or "Non fourni."}
 
 🌍 SOURCE
@@ -307,9 +334,6 @@ message = f"""
 
 🕒 PUBLICATION
 {format_date(published)}
-
-🏷️ CATÉGORIE
-Actualité financière (catégorie non fournie par Marketaux)
 
 💱 DEVISES DÉTECTÉES
 {currency_text}
@@ -327,96 +351,77 @@ Elles ne sont pas confirmées par l'article.
 {entity_text}
 
 🆔 ID
-{uuid}
+{news_id}
 
 🔗 ARTICLE
 {article_url}
 
 ━━━━━━━━━━━━━━━━━━
-Source des données : Marketaux
+Source : Marketaux
 Aucun signal BUY/SELL généré.
 """.strip()
 
 return message
 
-# ==========================================
+#
+==========================================
 
-MAIN
+10. PROGRAMME PRINCIPAL
 
-# ==========================================
+#
+==========================================
 
 def main():
-
 check_config()
 
 print("[BOT] Démarrage Marketaux Telegram")
 
 telegram_send(
-    "✅ BOT MARKETaux DÉMARRÉ\n"
+    "✅ BOT MARKETAUX DÉMARRÉ\n"
     "Telegram fonctionne.\n"
-    "Connexion à Marketaux en cours."
+    "Récupération des actualités en cours."
+)
+
+print("[MARKETAUX] Connexion à l'API...")
+
+news_list = get_news()
+
+print(
+    f"[MARKETAUX] {len(news_list)} actualité(s) reçue(s)."
 )
 
 seen_ids = set()
+sent_count = 0
 
-while True:
+for news in news_list:
+    news_id = news.get("uuid")
 
-    try:
+    if not news_id:
+        continue
 
-        print("[MARKETAUX] Récupération des actualités...")
+    if news_id in seen_ids:
+        continue
 
-        news_list = get_news()
+    message = format_news(news)
 
-        print(
-            f"[MARKETAUX] "
-            f"{len(news_list)} actualité(s) reçue(s)."
-        )
+    telegram_long_message(message)
 
-        for news in news_list:
+    seen_ids.add(news_id)
+    sent_count += 1
 
-            news_id = news.get("uuid")
+    print("[NEWS] Actualité traitée :", news_id)
 
-            if not news_id:
-                continue
+print(
+    f"[BOT] Terminé. {sent_count} actualité(s) traitée(s)."
+)
 
-            if news_id in seen_ids:
-                continue
+#
+==========================================
 
-            message = format_news(news)
+11. DEMARRAGE
 
-            telegram_long_message(message)
-
-            seen_ids.add(news_id)
-
-            print("[NEWS] Envoyée :", news_id)
-
-        # Limite la mémoire utilisée.
-        if len(seen_ids) > 500:
-            seen_ids.clear()
-
-    except urllib.error.HTTPError as error:
-
-        print(
-            "[API HTTP ERROR]",
-            error.code,
-            error.reason
-        )
-
-        try:
-            print(error.read().decode("utf-8")[:1000])
-        except Exception:
-            pass
-
-    except Exception as error:
-
-        print("[ERREUR]", str(error))
-
-    print(
-        f"[BOT] Prochaine vérification dans "
-        f"{POLL_INTERVAL // 60} minutes."
-    )
-
-    time.sleep(POLL_INTERVAL)
+#
+==========================================
 
 if name == "main":
 main()
