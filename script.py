@@ -7,13 +7,11 @@ import urllib.error
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
-#
-==========================================
+#==========================================
 
 1. CONFIGURATION
 
-#
-==========================================
+#==========================================
 
 MARKETAUX_API_KEY = os.getenv("MARKETAUX_API_KEY")
 TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
