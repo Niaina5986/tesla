@@ -1,11 +1,11 @@
 # ==================================================
-# MARKETaux NEWS -> TELEGRAM
+# MARKETaux FOREX + ECONOMIE -> TELEGRAM
 # ==================================================
 
 import os
 import re
-import html
 import json
+import html
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -26,49 +26,91 @@ CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 NEWS_LIMIT = 3
 NEWS_LANGUAGE = "en,fr"
+SEEN_FILE = "seen_ids.json"
+MAX_SAVED_IDS = 2000
 
 MADAGASCAR_TZ = ZoneInfo("Indian/Antananarivo")
 
+SEARCH_QUERY = (
+    '"forex" | "foreign exchange" | "currency" | '
+    '"exchange rate" | "Federal Reserve" | "central bank" | '
+    '"European Central Bank" | "Bank of Japan" | '
+    '"Bank of England" | "interest rate" | inflation | '
+    'CPI | PCE | NFP | payrolls | unemployment | GDP | '
+    '"monetary policy" | "rate decision" | "US dollar" | '
+    'euro | "Japanese yen" | "British pound" | "bond yields"'
+)
 
-# ==================================================
-# DEVISES
-# ==================================================
-
-CURRENCIES = {
-    "USD": ["USD", "US dollar", "US dollars"],
-    "EUR": ["EUR", "euro", "euros"],
-    "GBP": ["GBP", "British pound", "pound sterling"],
-    "JPY": ["JPY", "Japanese yen", "yen"],
-    "CHF": ["CHF", "Swiss franc"],
-    "CAD": ["CAD", "Canadian dollar"],
-    "AUD": ["AUD", "Australian dollar"],
-    "NZD": ["NZD", "New Zealand dollar"],
-    "CNY": ["CNY", "Chinese yuan", "renminbi", "yuan"],
+CURRENCY_ALIASES = {
+    "USD": ["US dollar", "U.S. dollar", "dollars", "dollar"],
+    "EUR": ["euro", "euros"],
+    "GBP": ["British pound", "pound sterling", "pounds"],
+    "JPY": ["Japanese yen", "yen"],
+    "CHF": ["Swiss franc", "Swiss francs"],
+    "CAD": ["Canadian dollar", "Canadian dollars"],
+    "AUD": ["Australian dollar", "Australian dollars"],
+    "NZD": ["New Zealand dollar", "New Zealand dollars"],
+    "CNY": ["Chinese yuan", "yuan", "renminbi"],
+    "INR": ["Indian rupee", "rupee", "rupees"],
 }
 
 
 # ==================================================
-# VERIFICATION CONFIGURATION
+# VERIFICATION
 # ==================================================
 
 def check_config():
 
     missing = []
 
-    if not API_KEY:
-        missing.append("MARKETAUX_API_KEY")
-
-    if not BOT_TOKEN:
-        missing.append("TELEGRAM_BOT_TOKEN")
-
-    if not CHAT_ID:
-        missing.append("TELEGRAM_CHAT_ID")
+    for name, value in [
+        ("MARKETAUX_API_KEY", API_KEY),
+        ("TELEGRAM_BOT_TOKEN", BOT_TOKEN),
+        ("TELEGRAM_CHAT_ID", CHAT_ID),
+    ]:
+        if not value:
+            missing.append(name)
 
     if missing:
         print("Secrets manquants :", ", ".join(missing))
         return False
 
     return True
+
+
+# ==================================================
+# MEMOIRE DES ARTICLES DEJA ENVOYES
+# ==================================================
+
+def load_seen_ids():
+
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as file:
+            data = json.load(file)
+
+        if isinstance(data, list):
+            return set(str(item) for item in data)
+
+    except FileNotFoundError:
+        pass
+    except (OSError, json.JSONDecodeError) as error:
+        print("Erreur historique :", error)
+
+    return set()
+
+
+def save_seen_ids(seen_ids):
+
+    try:
+        saved = sorted(seen_ids)[-MAX_SAVED_IDS:]
+
+        with open(SEEN_FILE, "w", encoding="utf-8") as file:
+            json.dump(saved, file, indent=2)
+
+        print("Historique sauvegarde.")
+
+    except OSError as error:
+        print("Erreur sauvegarde :", error)
 
 
 # ==================================================
@@ -82,6 +124,7 @@ def get_news():
         "limit": NEWS_LIMIT,
         "language": NEWS_LANGUAGE,
         "group_similar": "true",
+        "search": SEARCH_QUERY,
     }
 
     url = API_URL + "?" + urllib.parse.urlencode(params)
@@ -97,22 +140,20 @@ def get_news():
 
         articles = result.get("data", [])
 
-        print("Actualites recues :", len(articles))
+        print("Articles recus :", len(articles))
 
         return articles if isinstance(articles, list) else []
 
     except urllib.error.HTTPError as error:
         print("Erreur Marketaux HTTP :", error.code)
-    except urllib.error.URLError as error:
-        print("Erreur connexion :", error.reason)
-    except (json.JSONDecodeError, TimeoutError) as error:
-        print("Erreur lecture actualites :", error)
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        print("Erreur Marketaux :", error)
 
     return []
 
 
 # ==================================================
-# FORMATAGE DES DATES
+# DATES
 # ==================================================
 
 def format_date(value):
@@ -128,12 +169,12 @@ def format_date(value):
         if date.tzinfo is None:
             date = date.replace(tzinfo=timezone.utc)
 
-        utc_date = date.astimezone(timezone.utc)
-        local_date = date.astimezone(MADAGASCAR_TZ)
+        utc = date.astimezone(timezone.utc)
+        local = date.astimezone(MADAGASCAR_TZ)
 
         return (
-            f"UTC : {utc_date:%d/%m/%Y %H:%M}\n"
-            f"Madagascar : {local_date:%d/%m/%Y %H:%M}"
+            f"UTC : {utc:%d/%m/%Y %H:%M}\n"
+            f"Madagascar : {local:%d/%m/%Y %H:%M}"
         )
 
     except (ValueError, TypeError):
@@ -147,19 +188,25 @@ def format_date(value):
 def find_currencies(text):
 
     found = set()
+    upper = text.upper()
+    lower = text.lower()
 
-    for code, aliases in CURRENCIES.items():
+    codes = [
+        "USD", "EUR", "GBP", "JPY", "CHF",
+        "CAD", "AUD", "NZD", "CNY", "INR"
+    ]
+
+    for code in codes:
+        if re.search(rf"(?<![A-Z]){code}(?![A-Z])", upper):
+            found.add(code)
+
+    for code, aliases in CURRENCY_ALIASES.items():
 
         for alias in aliases:
 
-            if alias == code:
-                pattern = r"(?<![A-Z])" + code + r"(?![A-Z])"
-                match = re.search(pattern, text, re.IGNORECASE)
-            else:
-                pattern = r"(?<!\w)" + re.escape(alias) + r"(?!\w)"
-                match = re.search(pattern, text, re.IGNORECASE)
+            pattern = r"(?<!\w)" + re.escape(alias.lower()) + r"(?!\w)"
 
-            if match:
+            if re.search(pattern, lower):
                 found.add(code)
                 break
 
@@ -172,27 +219,22 @@ def find_currencies(text):
 
 def find_explicit_pairs(text):
 
+    codes = "USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|CNY|INR"
+
+    pattern = (
+        rf"(?<![A-Z])({codes})\s*[/\-]\s*"
+        rf"({codes})(?![A-Z])"
+    )
+
     pairs = set()
 
-    codes = "|".join(CURRENCIES.keys())
+    for match in re.finditer(pattern, text.upper()):
 
-    patterns = [
-        rf"(?<![A-Z])({codes})\s*[/\-]\s*({codes})(?![A-Z])",
-        rf"(?<![A-Z])({codes})\s+({codes})(?![A-Z])",
-        rf"(?<![A-Z])({codes})({codes})(?![A-Z])",
-    ]
+        base = match.group(1)
+        quote = match.group(2)
 
-    for pattern in patterns:
-
-        matches = re.finditer(pattern, text, re.IGNORECASE)
-
-        for match in matches:
-
-            base = match.group(1).upper()
-            quote = match.group(2).upper()
-
-            if base != quote:
-                pairs.add(f"{base}/{quote}")
+        if base != quote:
+            pairs.add(f"{base}/{quote}")
 
     return sorted(pairs)
 
@@ -205,17 +247,66 @@ def candidate_pairs(currencies, explicit_pairs):
 
     candidates = set()
 
-    for i in range(len(currencies)):
+    for index, first in enumerate(currencies):
 
-        for j in range(i + 1, len(currencies)):
+        for second in currencies[index + 1:]:
 
-            pair = f"{currencies[i]}/{currencies[j]}"
-            reverse = f"{currencies[j]}/{currencies[i]}"
+            pair = f"{first}/{second}"
+            reverse = f"{second}/{first}"
 
             if pair not in explicit_pairs and reverse not in explicit_pairs:
                 candidates.add(pair)
 
     return sorted(candidates)
+
+
+# ==================================================
+# CLASSIFICATION FOREX / ECONOMIE
+# ==================================================
+
+def classify_article(article):
+
+    title = str(article.get("title") or "")
+    description = str(
+        article.get("description")
+        or article.get("snippet")
+        or ""
+    )
+
+    text = f"{title} {description}".lower()
+
+    forex_terms = [
+        "forex", "foreign exchange", "currency",
+        "currencies", "exchange rate", "us dollar",
+        "euro", "yen", "pound sterling",
+        "fx market", "currency market"
+    ]
+
+    economic_terms = [
+        "federal reserve", "fed ", "fed's",
+        "central bank", "european central bank",
+        "ecb", "bank of japan", "boj",
+        "bank of england", "interest rate",
+        "rate decision", "inflation", "cpi",
+        "pce", "nfp", "payroll", "unemployment",
+        "jobs report", "gross domestic product",
+        "gdp", "monetary policy", "bond yield",
+        "treasury yield", "consumer prices",
+        "producer prices"
+    ]
+
+    categories = []
+
+    if any(term in text for term in forex_terms):
+        categories.append("FOREX")
+
+    if any(term in text for term in economic_terms):
+        categories.append("ECONOMIE")
+
+    if not categories:
+        return None
+
+    return " + ".join(categories)
 
 
 # ==================================================
@@ -251,41 +342,10 @@ def telegram_send(message):
 
 
 # ==================================================
-# ENVOI DES LONGS MESSAGES
-# ==================================================
-
-def telegram_long_message(message):
-
-    chunks = []
-
-    while len(message) > 3800:
-
-        position = message.rfind("\n", 0, 3800)
-
-        if position <= 0:
-            position = 3800
-
-        chunks.append(message[:position])
-        message = message[position:].lstrip("\n")
-
-    if message:
-        chunks.append(message)
-
-    success = True
-
-    for chunk in chunks:
-
-        if not telegram_send(chunk):
-            success = False
-
-    return success
-
-
-# ==================================================
 # FORMATAGE DES ACTUALITES
 # ==================================================
 
-def format_news(article):
+def format_news(article, category):
 
     title = article.get("title") or "Titre non fourni"
 
@@ -297,15 +357,15 @@ def format_news(article):
 
     source = article.get("source") or "Source non fournie"
 
-    date = format_date(article.get("published_at"))
-
     article_id = article.get("uuid") or article.get("id") or "Non fourni"
 
     article_url = article.get("url") or ""
 
+    date = format_date(article.get("published_at"))
+
     entities = article.get("entities") or []
 
-    entity_names = []
+    names = []
     tickers = []
 
     for entity in entities:
@@ -317,33 +377,28 @@ def format_news(article):
         symbol = entity.get("symbol")
 
         if name and symbol:
-            entity_names.append(f"{name} ({symbol})")
+            names.append(f"{name} ({symbol})")
         elif name:
-            entity_names.append(name)
+            names.append(str(name))
         elif symbol:
-            entity_names.append(symbol)
+            names.append(str(symbol))
 
         if symbol:
-            tickers.append(symbol)
+            tickers.append(str(symbol))
 
     full_text = " ".join([
         str(title),
         str(description),
-        " ".join(entity_names),
+        " ".join(names),
         " ".join(tickers),
     ])
 
     currencies = find_currencies(full_text)
-
-    explicit_pairs = find_explicit_pairs(full_text)
-
-    inferred_pairs = candidate_pairs(
-        currencies,
-        explicit_pairs
-    )
+    explicit = find_explicit_pairs(full_text)
+    candidates = candidate_pairs(currencies, explicit)
 
     message = (
-        "📰 <b>ACTUALITE FINANCIERE</b>\n\n"
+        f"📰 <b>ACTUALITE {html.escape(category)}</b>\n\n"
         f"<b>Titre :</b> {html.escape(str(title))}\n\n"
         f"<b>Description :</b> {html.escape(str(description))}\n\n"
         f"<b>Source :</b> {html.escape(str(source))}\n"
@@ -351,35 +406,27 @@ def format_news(article):
         f"<b>ID :</b> {html.escape(str(article_id))}\n"
     )
 
-    if entity_names:
+    if names:
 
         message += "\n<b>Entites / tickers :</b>\n"
 
-        for name in entity_names[:10]:
+        for name in names[:10]:
             message += f"• {html.escape(name)}\n"
 
     message += "\n<b>Devises detectees :</b> "
-
     message += ", ".join(currencies) if currencies else "Aucune"
 
-    message += "\n<b>Paires explicitement mentionnees :</b> "
+    message += "\n<b>Paires explicites :</b> "
+    message += ", ".join(explicit) if explicit else "Aucune"
 
-    message += ", ".join(explicit_pairs) if explicit_pairs else "Aucune"
-
-    if inferred_pairs:
-
-        message += (
-            "\n<b>Paires candidates (deduites) :</b> "
-            + ", ".join(inferred_pairs)
-        )
+    message += "\n<b>Paires candidates (deduites) :</b> "
+    message += ", ".join(candidates) if candidates else "Aucune"
 
     if article_url:
 
         safe_url = html.escape(str(article_url), quote=True)
 
-        message += (
-            f'\n\n<a href="{safe_url}">Lire l article</a>'
-        )
+        message += f'\n\n<a href="{safe_url}">Lire l article</a>'
 
     return message
 
@@ -390,11 +437,12 @@ def format_news(article):
 
 def main():
 
-    print("Demarrage Marketaux Telegram...")
+    print("Demarrage du bot...")
 
     if not check_config():
         return
 
+    seen_ids = load_seen_ids()
     articles = get_news()
 
     if not articles:
@@ -402,25 +450,49 @@ def main():
         return
 
     sent = 0
+    skipped = 0
 
     for article in articles:
 
         if not isinstance(article, dict):
             continue
 
-        message = format_news(article)
+        article_id = str(
+            article.get("uuid") or article.get("id") or ""
+        ).strip()
 
-        if telegram_long_message(message):
+        if not article_id:
+            skipped += 1
+            continue
 
+        if article_id in seen_ids:
+            print("Doublon ignore :", article_id)
+            skipped += 1
+            continue
+
+        category = classify_article(article)
+
+        if not category:
+            print("Hors sujet :", article.get("title", "Sans titre"))
+            skipped += 1
+            continue
+
+        message = format_news(article, category)
+
+        if telegram_send(message):
+
+            seen_ids.add(article_id)
             sent += 1
 
-            print("Article envoye :", article.get("uuid", "ID inconnu"))
+            print("Article envoye :", article_id)
 
         else:
 
-            print("Echec envoi :", article.get("uuid", "ID inconnu"))
+            print("Echec Telegram :", article_id)
 
-    print(f"Termine : {sent}/{len(articles)} articles envoyes.")
+    save_seen_ids(seen_ids)
+
+    print(f"Termine : {sent} envoye(s), {skipped} ignore(s).")
 
 
 # ==================================================
