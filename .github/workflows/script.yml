@@ -1,4 +1,4 @@
-name: MARKETAUX NEWS TELEGRAM
+name: MARKETaux NEWS TELEGRAM
 
 on:
   workflow_dispatch:
@@ -6,7 +6,11 @@ on:
     - cron: "5 * * * *"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: marketaux-news
+  cancel-in-progress: false
 
 jobs:
   monitor:
@@ -28,3 +32,13 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: python -u script.py
+
+      - name: Save news history
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add seen_ids.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Update news history"
+            git push
+          fi
