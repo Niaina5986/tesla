@@ -1,0 +1,64 @@
+🔬 BOOM1000 — ANALYSE MICROSCOPIQUE
+
+🕒 Actualisation : 2026-12-22 14:35 UTC
+📚 Bougies M1 : 20,000
+⚡ Ticks enregistrés : 50,000
+📊 Paires analysées : 19,998
+
+SPIKES
+🟢 Spikes détectés : 1,039
+📈 Taux global : 5.20%
+
+COUVERTURE TICKS
+Minutes avec ticks pour la bougie -1 : 831
+
+DERNIÈRE BOUGIE
+Open : 16593.888
+High : 16593.888
+Low : 16592.775
+Close : 16592.775
+Amplitude : 1.1129999999975553
+
+MEILLEURES CONFIGURATIONS
+• VERT_VERT_GRAND_GRAND_FAIBLE_FAIBLE_DIMINUTION
+  Occurrences : 30
+  Spikes : 4
+  Taux : 13.33%
+  Écart baseline : +8.14 points
+• VERT_VERT_GRAND_GRAND_FAIBLE_FAIBLE_EXPANSION
+  Occurrences : 21
+  Spikes : 2
+  Taux : 9.52%
+  Écart baseline : +4.33 points
+• ROUGE_VERT_GRAND_GRAND_FAIBLE_FAIBLE_EXPANSION
+  Occurrences : 956
+  Spikes : 65
+  Taux : 6.80%
+  Écart baseline : +1.60 points
+• VERT_ROUGE_GRAND_GRAND_MOYENNE_FAIBLE_COMPRESSION
+  Occurrences : 48
+  Spikes : 3
+  Taux : 6.25%
+  Écart baseline : +1.05 points
+• ROUGE_ROUGE_GRAND_GRAND_FAIBLE_FAIBLE_STABLE
+  Occurrences : 8945
+  Spikes : 482
+  Taux : 5.39%
+  Écart baseline : +0.19 points
+
+VALIDATION CHRONOLOGIQUE
+• VERT_VERT_GRAND_GRAND_FAIBLE_FAIBLE_DIMINUTION
+  Entraînement : 10.00%
+  Test futur : 20.00%
+  Cas test : 10
+• ROUGE_VERT_GRAND_GRAND_FAIBLE_FAIBLE_EXPANSION
+  Entraînement : 6.80%
+  Test futur : 6.80%
+  Cas test : 294
+• ROUGE_ROUGE_GRAND_GRAND_FAIBLE_FAIBLE_STABLE
+  Entraînement : 5.29%
+  Test futur : 5.62%
+  Cas test : 2705
+
+ℹ️ Analyse statistique historique, pas une prédiction garantie.
+Les ticks ne sont interprétables que sur les minutes réellement couvertes.
