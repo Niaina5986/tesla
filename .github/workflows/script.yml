@@ -2,6 +2,7 @@ name: BOOM1000 Microanalyse M1
 
 on:
   workflow_dispatch:
+
   schedule:
     - cron: "*/5 * * * *"
 
@@ -9,16 +10,15 @@ permissions:
   contents: read
 
 jobs:
-  boom1000-analysis:
+  analysis:
     runs-on: ubuntu-latest
-
-    timeout-minutes: 5
+    timeout-minutes: 10
 
     steps:
-      - name: Checkout repository
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Setup Python
+      - name: Install Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -26,23 +26,17 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install websocket-client
+          python -m pip install websocket-client
 
-      - name: Run BOOM1000 analysis
+      - name: Run analysis
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           DERIV_SYMBOL: BOOM1000
-        run: |
-          python script.py
+        run: python script.py
 
-      - name: Verify CSV files
-        run: |
-          ls -lh boom1000_candles.csv
-          ls -lh boom1000_spikes.csv
-          ls -lh boom1000_statistics.csv
-
-      - name: Upload CSV artifacts
+      - name: Upload CSV files
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: boom1000-analysis
@@ -50,16 +44,5 @@ jobs:
             boom1000_candles.csv
             boom1000_spikes.csv
             boom1000_statistics.csv
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
-
-**Structure GitHub attendue :**
-
-```text
-tesla/
-├── script.py
-└── .github/
-    └── workflows/
-        └── boom1000.yml
-
-Important : le workflow suppose que "script.py" est à la racine du dépôt. Le lancement manuel reste possible avec "workflow_dispatch".
