@@ -1,161 +1,272 @@
 import os
 import glob
 import json
-import urllib.request
-import urllib.parse
+import hashlib
+import itertools
+import warnings
 from datetime import datetime, timezone
 
 import numpy as np
 import pandas as pd
 
+warnings.filterwarnings("ignore")
 
 # ============================================================
-# BOOM1000 - ANALYSE AVANT SPIKE
-# V1 CONSERVEE + V2 A V7
+# CONFIGURATION
 # ============================================================
 
-CANDLE_FILE = "data/boom1000_candles.csv"
-TICK_FILES = "data/ticks/*.csv"
+BASE_DIR = "data"
+TICKS_DIR = os.path.join(BASE_DIR, "ticks")
+CANDLES_FILE = os.path.join(BASE_DIR, "boom1000_candles.csv")
 
-OUTPUT_DIR = "results"
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+RESULTS_DIR = "results"
 
-SPIKE_MULTIPLIER = 3.0
-SPIKE_WINDOW = 30
-MIN_BASELINE = 10
+# Définition du spike :
+# Bougie verte dont l'amplitude High-Low dépasse
+# 2.5 fois la médiane des amplitudes précédentes.
+SPIKE_MULTIPLIER = 2.5
+SPIKE_LOOKBACK = 60
 
-TRAIN_RATIO = 0.70
+# Recherche statistique
+MIN_TRAIN_SAMPLES = 50
+MIN_TRAIN_SPIKES = 5
 
-MIN_TOTAL_N = 100
-MIN_VALIDATION_N = 30
+TRAIN_RATIO = 0.60
+VALIDATION_RATIO = 0.20
 
-# V1 INTENABLE
-V1_RSI = 89
-V1_CLOSE_POSITION = 0.80
+# Nombre de configurations conservées pour les combinaisons
+TOP_SINGLE = 45
+TOP_TRIPLE = 18
 
+# Quantiles testés automatiquement
+QUANTILES_HIGH = [0.50, 0.60, 0.70, 0.80, 0.90]
+QUANTILES_LOW = [0.10, 0.20, 0.30, 0.40, 0.50]
 
 # ============================================================
-# RSI
+# OUTILS
 # ============================================================
 
-def calculate_rsi(series, period):
+def log(message):
+    print(f"[{datetime.now().strftime('%H:%M:%S')}] {message}")
 
-    delta = series.diff()
 
-    gain = delta.clip(lower=0)
-    loss = -delta.clip(upper=0)
+def normalize_columns(df):
+    df.columns = [
+        str(c).strip().lower().replace(" ", "_")
+        for c in df.columns
+    ]
+    return df
 
-    avg_gain = gain.ewm(
-        alpha=1 / period,
-        min_periods=period,
-        adjust=False
-    ).mean()
 
-    avg_loss = loss.ewm(
-        alpha=1 / period,
-        min_periods=period,
-        adjust=False
-    ).mean()
+def find_column(df, possibilities):
+    for name in possibilities:
+        if name in df.columns:
+            return name
+    return None
 
-    rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    rsi = 100 - (100 / (1 + rs))
+def to_epoch(series):
+    """
+    Convertit les timestamps en secondes Unix.
+    Accepte secondes, millisecondes et dates texte.
+    """
 
-    rsi = rsi.mask(
-        (avg_loss == 0) & (avg_gain > 0), 100
+    numeric = pd.to_numeric(series, errors="coerce")
+
+    if numeric.notna().mean() > 0.80:
+        median = numeric.dropna().median()
+
+        if median > 1e12:
+            return numeric / 1000
+
+        return numeric
+
+    dates = pd.to_datetime(
+        series,
+        errors="coerce",
+        utc=True
     )
 
-    rsi = rsi.mask(
-        (avg_gain == 0) & (avg_loss > 0), 0
+    return dates.astype("int64") / 1e9
+
+
+def wilson_lower(successes, total):
+    if total <= 0:
+        return 0
+
+    z = 1.96
+    p = successes / total
+
+    denominator = 1 + z*z/total
+
+    center = p + z*z/(2*total)
+
+    margin = z * np.sqrt(
+        (p*(1-p) + z*z/(4*total))/total
     )
 
-    return rsi
+    return max(0, (center-margin)/denominator)
+
+
+def safe_ratio(a, b):
+    if pd.isna(a) or pd.isna(b) or b == 0:
+        return np.nan
+
+    return a / b
 
 
 # ============================================================
-# LECTURE DES BOUGIES
+# CHARGEMENT DES BOUGIES
 # ============================================================
 
 def load_candles():
 
-    df = pd.read_csv(CANDLE_FILE)
+    if not os.path.exists(CANDLES_FILE):
+        raise FileNotFoundError(
+            f"Fichier introuvable : {CANDLES_FILE}"
+        )
 
-    required = [
-        "epoch",
-        "open",
-        "high",
-        "low",
-        "close"
-    ]
+    df = pd.read_csv(CANDLES_FILE)
+    df = normalize_columns(df)
+
+    time_col = find_column(
+        df,
+        ["epoch", "timestamp", "time", "datetime", "date"]
+    )
+
+    if time_col is None:
+        raise ValueError(
+            "Colonne temporelle introuvable dans les bougies."
+        )
+
+    required = ["open", "high", "low", "close"]
 
     for col in required:
         if col not in df.columns:
             raise ValueError(
-                f"Colonne manquante : {col}"
+                f"Colonne {col} introuvable dans les bougies."
             )
 
-    df = df.drop_duplicates("epoch")
+    df["epoch_seconds"] = to_epoch(df[time_col])
 
-    df = df.sort_values("epoch").reset_index(drop=True)
-
-    for col in ["open", "high", "low", "close"]:
+    for col in required:
         df[col] = pd.to_numeric(
-            df[col], errors="coerce"
+            df[col],
+            errors="coerce"
         )
 
     df = df.dropna(
-        subset=["open", "high", "low", "close"]
+        subset=["epoch_seconds"] + required
     )
+
+    df = df.sort_values("epoch_seconds")
+
+    df = df.drop_duplicates(
+        subset=["epoch_seconds"],
+        keep="last"
+    )
+
+    df["minute_epoch"] = (
+        df["epoch_seconds"] // 60
+    ).astype("int64")
 
     return df.reset_index(drop=True)
 
 
 # ============================================================
-# LECTURE DES TICKS
+# CHARGEMENT AUTOMATIQUE DES TICKS
 # ============================================================
 
 def load_ticks():
 
-    files = glob.glob(TICK_FILES)
+    files = glob.glob(
+        os.path.join(TICKS_DIR, "*.csv")
+    )
 
     if not files:
-        print("ATTENTION : aucun fichier tick trouvé.")
+        log("Aucun fichier tick trouvé.")
         return None
 
+    log(f"{len(files)} fichier(s) tick détecté(s).")
+
     frames = []
+
+    time_names = [
+        "epoch",
+        "timestamp",
+        "time",
+        "datetime",
+        "date"
+    ]
+
+    price_names = [
+        "price",
+        "quote",
+        "rate",
+        "bid",
+        "close",
+        "tick"
+    ]
 
     for file in files:
 
         try:
+            df = pd.read_csv(
+                file,
+                sep=None,
+                engine="python"
+            )
 
-            tick = pd.read_csv(file)
+            df = normalize_columns(df)
 
-            required = [
-                "epoch",
-                "price"
-            ]
+            time_col = find_column(
+                df,
+                time_names
+            )
 
-            if not all(c in tick.columns for c in required):
+            price_col = find_column(
+                df,
+                price_names
+            )
+
+            if time_col is None or price_col is None:
+                log(
+                    f"Fichier ignoré : {os.path.basename(file)} "
+                    "- colonnes temps/prix non reconnues."
+                )
                 continue
 
-            tick = tick[required].copy()
+            temp = pd.DataFrame()
 
-            tick["epoch"] = pd.to_numeric(
-                tick["epoch"], errors="coerce"
+            temp["epoch"] = to_epoch(
+                df[time_col]
             )
 
-            tick["price"] = pd.to_numeric(
-                tick["price"], errors="coerce"
+            temp["price"] = pd.to_numeric(
+                df[price_col],
+                errors="coerce"
             )
 
-            tick = tick.dropna()
+            temp = temp.dropna(
+                subset=["epoch", "price"]
+            )
 
-            frames.append(tick)
+            if len(temp):
+                frames.append(temp)
+
+                log(
+                    f"{os.path.basename(file)} : "
+                    f"{len(temp)} ticks"
+                )
 
         except Exception as e:
-            print("Erreur tick :", file, e)
+
+            log(
+                f"Erreur fichier {file} : {e}"
+            )
 
     if not frames:
+        log("Aucun tick exploitable.")
         return None
 
     ticks = pd.concat(
@@ -163,529 +274,1153 @@ def load_ticks():
         ignore_index=True
     )
 
-    ticks = ticks.drop_duplicates("epoch")
-
     ticks = ticks.sort_values("epoch")
 
-    ticks["minute"] = (
-        ticks["epoch"] // 60
-    ).astype(int)
-
-    ticks["movement"] = (
-        ticks["price"].diff().abs()
+    ticks = ticks.drop_duplicates(
+        subset=["epoch", "price"]
     )
+
+    ticks["minute_epoch"] = (
+        ticks["epoch"] // 60
+    ).astype("int64")
+
+    ticks = ticks.reset_index(drop=True)
+
+    log(f"Total ticks récupérés : {len(ticks)}")
 
     return ticks
 
 
 # ============================================================
-# SPIKES
+# ANALYSE MICROSTRUCTURE DES TICKS
 # ============================================================
 
-def detect_spikes(df):
+def calculate_tick_features(ticks):
 
-    ranges = df["high"] - df["low"]
+    if ticks is None:
+        return None
 
-    previous_baseline = (
-        ranges.shift(1)
-        .rolling(
-            SPIKE_WINDOW,
-            min_periods=MIN_BASELINE
-        )
-        .median()
+    log("Calcul des caractéristiques des ticks...")
+
+    t = ticks.copy()
+
+    # Variation entre deux ticks consécutifs
+    t["delta"] = t["price"].diff()
+
+    # Nombre de mouvements
+    t["up"] = (t["delta"] > 0).astype(int)
+    t["down"] = (t["delta"] < 0).astype(int)
+
+    # Mouvement absolu
+    t["abs_delta"] = t["delta"].abs()
+
+    # Mouvement positif et négatif
+    t["positive_delta"] = t["delta"].clip(lower=0)
+    t["negative_delta"] = -t["delta"].clip(upper=0)
+
+    grouped = t.groupby("minute_epoch")
+
+    features = grouped.agg(
+        tick_count=("price", "count"),
+        tick_high=("price", "max"),
+        tick_low=("price", "min"),
+        tick_first=("price", "first"),
+        tick_last=("price", "last"),
+        up_count=("up", "sum"),
+        down_count=("down", "sum"),
+        gross_movement=("abs_delta", "sum"),
+        positive_movement=("positive_delta", "sum"),
+        negative_movement=("negative_delta", "sum"),
+        first_time=("epoch", "min"),
+        last_time=("epoch", "max")
+    ).reset_index()
+
+    features["tick_range"] = (
+        features["tick_high"] -
+        features["tick_low"]
     )
 
-    threshold = (
-        previous_baseline * SPIKE_MULTIPLIER
+    features["tick_duration"] = (
+        features["last_time"] -
+        features["first_time"]
+    ).clip(lower=1)
+
+    # Activité
+    features["tick_frequency"] = (
+        features["tick_count"] /
+        features["tick_duration"]
     )
 
-    green = df["close"] > df["open"]
-
-    spike = (
-        (ranges >= threshold)
-        & green
-        & threshold.notna()
+    # Rapidité des mouvements
+    features["tick_speed"] = (
+        features["gross_movement"] /
+        features["tick_duration"]
     )
 
-    return spike.fillna(False)
-
-
-# ============================================================
-# MICROSTRUCTURE DES DEUX BOUGIES
-# ============================================================
-
-def calculate_features(df, ticks):
-
-    data = df.copy()
-
-    candle_range = (
-        data["high"] - data["low"]
+    # Pression directionnelle
+    total_moves = (
+        features["up_count"] +
+        features["down_count"]
     ).replace(0, np.nan)
 
-    data["close_position"] = (
-        (data["close"] - data["low"])
-        / candle_range
+    features["tick_pressure"] = (
+        features["up_count"] -
+        features["down_count"]
+    ) / total_moves
+
+    total_movement = (
+        features["positive_movement"] +
+        features["negative_movement"]
+    ).replace(0, np.nan)
+
+    features["movement_pressure"] = (
+        features["positive_movement"] -
+        features["negative_movement"]
+    ) / total_movement
+
+    # Intensité
+    features["movement_per_tick"] = (
+        features["gross_movement"] /
+        features["tick_count"].replace(0, np.nan)
     )
 
-    data["upper_wick_ratio"] = (
-        data["high"]
-        - data[["open", "close"]].max(axis=1)
-    ) / candle_range
+    # Intervalle moyen entre les ticks
+    features["average_tick_interval"] = (
+        features["tick_duration"] /
+        (features["tick_count"] - 1).clip(lower=1)
+    )
 
-    data["lower_wick_ratio"] = (
-        data[["open", "close"]].min(axis=1)
-        - data["low"]
-    ) / candle_range
+    # Accélération de l'activité
+    features = features.sort_values("minute_epoch")
 
-    data["volatility"] = candle_range
+    features["tick_acceleration"] = (
+        features["tick_frequency"] /
+        features["tick_frequency"].shift(1).replace(0, np.nan)
+    )
 
-    data["volatility_ratio"] = (
+    features["speed_acceleration"] = (
+        features["tick_speed"] /
+        features["tick_speed"].shift(1).replace(0, np.nan)
+    )
+
+    features = features.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    return features
+
+
+# ============================================================
+# RSI 1 À 5
+# ============================================================
+
+def calculate_rsi(close, period):
+
+    delta = close.diff()
+
+    gain = delta.clip(lower=0)
+    loss = -delta.clip(upper=0)
+
+    avg_gain = gain.rolling(
+        period,
+        min_periods=period
+    ).mean()
+
+    avg_loss = loss.rolling(
+        period,
+        min_periods=period
+    ).mean()
+
+    rs = avg_gain / avg_loss.replace(0, np.nan)
+
+    rsi = 100 - (100 / (1 + rs))
+
+    rsi = rsi.mask(
+        (avg_loss == 0) & (avg_gain > 0),
+        100
+    )
+
+    rsi = rsi.mask(
+        (avg_gain == 0) & (avg_loss > 0),
+        0
+    )
+
+    rsi = rsi.mask(
+        (avg_gain == 0) & (avg_loss == 0),
+        50
+    )
+
+    return rsi
+
+
+# ============================================================
+# CONSTRUCTION DES VARIABLES
+# ============================================================
+
+def build_features(candles, tick_features):
+
+    log("Construction des variables...")
+
+    df = candles.copy()
+
+    # Amplitude High-Low
+    df["candle_range"] = (
+        df["high"] - df["low"]
+    )
+
+    # Position de clôture dans la bougie
+    candle_range = df["candle_range"].replace(
+        0,
+        np.nan
+    )
+
+    df["close_position"] = (
+        (df["close"] - df["low"]) /
         candle_range
-        / candle_range.shift(1).rolling(
-            30,
-            min_periods=10
-        ).median()
     )
 
-    # RSI
+    # Mèches
+    df["upper_wick"] = (
+        df["high"] -
+        df[["open", "close"]].max(axis=1)
+    )
+
+    df["lower_wick"] = (
+        df[["open", "close"]].min(axis=1) -
+        df["low"]
+    )
+
+    df["upper_wick_ratio"] = (
+        df["upper_wick"] / candle_range
+    )
+
+    df["lower_wick_ratio"] = (
+        df["lower_wick"] / candle_range
+    )
+
+    # Volatilité par rapport à l'historique précédent
+    previous_median = (
+        df["candle_range"]
+        .rolling(
+            SPIKE_LOOKBACK,
+            min_periods=20
+        )
+        .median()
+        .shift(1)
+    )
+
+    df["volatility_ratio"] = (
+        df["candle_range"] /
+        previous_median.replace(0, np.nan)
+    )
+
+    # RSI uniquement de 1 à 5
     for period in range(1, 6):
 
-        data[f"rsi_{period}"] = calculate_rsi(
-            data["close"],
+        df[f"rsi_{period}"] = calculate_rsi(
+            df["close"],
             period
         )
 
-    # ========================================================
-    # TICKS PAR MINUTE
-    # ========================================================
+    # Ajouter les caractéristiques des ticks
+    if tick_features is not None:
 
-    if ticks is not None:
-
-        tick_stats = ticks.groupby("minute").agg(
-            tick_count=("price", "count"),
-            tick_movement=("movement", "sum"),
-            tick_range=("price", lambda x: x.max() - x.min())
-        )
-
-        tick_stats.index.name = "minute"
-
-        data["minute"] = (
-            data["epoch"] // 60
-        ).astype(int)
-
-        data = data.merge(
-            tick_stats,
-            left_on="minute",
-            right_index=True,
+        df = df.merge(
+            tick_features,
+            on="minute_epoch",
             how="left"
-        )
-
-        data["tick_count"] = (
-            data["tick_count"].fillna(0)
-        )
-
-        data["tick_movement"] = (
-            data["tick_movement"].fillna(0)
-        )
-
-        data["tick_range"] = (
-            data["tick_range"].fillna(0)
-        )
-
-        data["tick_activity_ratio"] = (
-            data["tick_count"]
-            / data["tick_count"].shift(1).rolling(
-                30,
-                min_periods=10
-            ).median()
-        )
-
-        data["tick_movement_ratio"] = (
-            data["tick_movement"]
-            / data["tick_movement"].shift(1).rolling(
-                30,
-                min_periods=10
-            ).median()
         )
 
     else:
 
-        for col in [
-            "tick_count",
-            "tick_movement",
-            "tick_range",
-            "tick_activity_ratio",
-            "tick_movement_ratio"
-        ]:
-            data[col] = np.nan
+        log(
+            "ATTENTION : analyse des ticks impossible. "
+            "Les variables tick ne seront pas utilisées."
+        )
 
-    # ========================================================
-    # DISTANCE DEPUIS LE DERNIER SPIKE
-    # ========================================================
+    tick_columns = [
+        "tick_count",
+        "tick_range",
+        "tick_frequency",
+        "tick_speed",
+        "tick_pressure",
+        "movement_pressure",
+        "gross_movement",
+        "movement_per_tick",
+        "average_tick_interval",
+        "tick_acceleration",
+        "speed_acceleration"
+    ]
 
-    data["spike"] = detect_spikes(data)
+    for col in tick_columns:
 
-    distance = []
+        if col not in df.columns:
+            df[col] = np.nan
+
+    # Les variables de c1 et c2 uniquement
+    base_features = [
+        "candle_range",
+        "close_position",
+        "upper_wick_ratio",
+        "lower_wick_ratio",
+        "volatility_ratio"
+    ]
+
+    base_features += [
+        f"rsi_{p}" for p in range(1, 6)
+    ]
+
+    base_features += tick_columns
+
+    for col in base_features:
+
+        df[f"c1_{col}"] = df[col].shift(1)
+        df[f"c2_{col}"] = df[col].shift(2)
+
+    # Comparaisons entre c1 et c2
+    comparative_features = [
+        "tick_count",
+        "tick_frequency",
+        "tick_speed",
+        "tick_range",
+        "gross_movement",
+        "tick_pressure",
+        "movement_pressure",
+        "volatility_ratio",
+        "candle_range"
+    ]
+
+    for col in comparative_features:
+
+        df[f"change_{col}"] = (
+            df[f"c1_{col}"] /
+            df[f"c2_{col}"].replace(0, np.nan)
+        )
+
+        df[f"diff_{col}"] = (
+            df[f"c1_{col}"] -
+            df[f"c2_{col}"]
+        )
+
+    # Temps depuis le dernier spike
+    # Le compteur est calculé uniquement à partir du passé.
     last_spike = None
+    distances = []
 
-    for i in range(len(data)):
+    for i in range(len(df)):
 
         if last_spike is None:
-            distance.append(np.nan)
+            distances.append(np.nan)
         else:
-            distance.append(i - last_spike)
+            distances.append(i - last_spike)
 
-        if data.loc[i, "spike"]:
-            last_spike = i
+        if i > 0:
+            # Le spike précédent est déterminé à partir
+            # de la bougie déjà terminée.
+            if bool(df.iloc[i - 1]["is_spike"]):
+                last_spike = i - 1
 
-    data["minutes_since_spike"] = distance
+    df["minutes_since_spike"] = distances
 
-    return data
+    # Les données c1 et c2 sont maintenant prêtes.
+    return df
 
 
 # ============================================================
-# DATASET : EXACTEMENT C2 ET C1
+# IDENTIFICATION DES SPIKES
 # ============================================================
 
-def build_dataset(data):
+def detect_spikes(df):
 
-    rows = []
+    log("Identification des spikes verts...")
 
-    for i in range(2, len(data)):
+    previous_median = (
+        df["candle_range"]
+        .rolling(
+            SPIKE_LOOKBACK,
+            min_periods=20
+        )
+        .median()
+        .shift(1)
+    )
 
-        c2 = data.iloc[i - 2]
-        c1 = data.iloc[i - 1]
-        target = data.iloc[i]
+    # Bougie verte + amplitude importante.
+    # Le corps n'est jamais utilisé comme variable.
+    green = df["close"] > df["open"]
 
-        row = {
-            "epoch": target["epoch"],
-            "spike": int(target["spike"]),
+    spike = (
+        green &
+        (df["candle_range"] >=
+         previous_median * SPIKE_MULTIPLIER)
+    )
 
-            # V1
-            "c1_rsi4": c1["rsi_4"],
-            "c1_rsi5": c1["rsi_5"],
-            "c1_close_position": c1["close_position"],
+    df["is_spike"] = spike.fillna(False).astype(int)
 
-            # RSI C2
-            "c2_rsi4": c2["rsi_4"],
-            "c2_rsi5": c2["rsi_5"],
+    return df
 
-            # MECHES
-            "c1_upper_wick": c1["upper_wick_ratio"],
-            "c1_lower_wick": c1["lower_wick_ratio"],
 
-            "c2_upper_wick": c2["upper_wick_ratio"],
-            "c2_lower_wick": c2["lower_wick_ratio"],
+# ============================================================
+# PRÉPARATION DES DONNÉES
+# ============================================================
 
-            # VOLATILITE
-            "c1_volatility_ratio": c1["volatility_ratio"],
-            "c2_volatility_ratio": c2["volatility_ratio"],
+def prepare_dataset():
 
-            # TICKS
-            "c1_tick_count": c1["tick_count"],
-            "c2_tick_count": c2["tick_count"],
+    candles = load_candles()
 
-            "c1_tick_activity": c1["tick_activity_ratio"],
-            "c2_tick_activity": c2["tick_activity_ratio"],
+    ticks = load_ticks()
 
-            "c1_tick_movement": c1["tick_movement_ratio"],
-            "c2_tick_movement": c2["tick_movement_ratio"],
+    tick_features = calculate_tick_features(
+        ticks
+    )
 
-            # TEMPS DEPUIS LE DERNIER SPIKE
-            "minutes_since_spike": c1["minutes_since_spike"]
-        }
+    # Détection des spikes avant calcul du compteur
+    candles["candle_range"] = (
+        candles["high"] - candles["low"]
+    )
 
-        rows.append(row)
+    candles = detect_spikes(candles)
 
-    result = pd.DataFrame(rows)
+    df = build_features(
+        candles,
+        tick_features
+    )
+
+    # Exclure les premières lignes incomplètes
+    df = df.replace(
+        [np.inf, -np.inf],
+        np.nan
+    )
+
+    df = df.sort_values(
+        "epoch_seconds"
+    ).reset_index(drop=True)
+
+    return df
+
+
+# ============================================================
+# VARIABLES UTILISABLES
+# ============================================================
+
+def get_feature_columns(df):
+
+    excluded = {
+        "epoch",
+        "epoch_seconds",
+        "minute_epoch",
+        "open",
+        "high",
+        "low",
+        "close",
+        "is_spike",
+        "first_time",
+        "last_time",
+        "tick_high",
+        "tick_low",
+        "tick_first",
+        "tick_last"
+    }
+
+    columns = []
+
+    for col in df.columns:
+
+        if col in excluded:
+            continue
+
+        if not (
+            col.startswith("c1_") or
+            col.startswith("c2_") or
+            col.startswith("change_") or
+            col.startswith("diff_") or
+            col == "minutes_since_spike"
+        ):
+            continue
+
+        if pd.api.types.is_numeric_dtype(df[col]):
+
+            if df[col].notna().sum() >= 100:
+                columns.append(col)
+
+    return columns
+
+
+# ============================================================
+# DÉCOUPAGE CHRONOLOGIQUE
+# ============================================================
+
+def chronological_split(df):
+
+    n = len(df)
+
+    train_end = int(n * TRAIN_RATIO)
+
+    validation_end = int(
+        n * (TRAIN_RATIO + VALIDATION_RATIO)
+    )
+
+    train = np.zeros(n, dtype=bool)
+    validation = np.zeros(n, dtype=bool)
+    test = np.zeros(n, dtype=bool)
+
+    train[:train_end] = True
+
+    validation[
+        train_end:validation_end
+    ] = True
+
+    test[validation_end:] = True
+
+    return train, validation, test
+
+
+# ============================================================
+# ÉVALUATION STATISTIQUE
+# ============================================================
+
+def evaluate_mask(
+    mask,
+    target,
+    train_mask,
+    validation_mask,
+    test_mask
+):
+
+    result = {}
+
+    for name, split in [
+        ("train", train_mask),
+        ("validation", validation_mask),
+        ("test", test_mask)
+    ]:
+
+        selected = mask & split
+
+        total = int(selected.sum())
+
+        spikes = int(
+            target[selected].sum()
+        )
+
+        rate = (
+            spikes / total
+            if total > 0
+            else 0
+        )
+
+        result[f"{name}_n"] = total
+        result[f"{name}_spikes"] = spikes
+        result[f"{name}_rate"] = rate
+
+        result[f"{name}_wilson"] = wilson_lower(
+            spikes,
+            total
+        )
 
     return result
 
 
 # ============================================================
-# EVALUATION
+# GÉNÉRATION DES CONDITIONS
 # ============================================================
 
-def evaluate(df, name, mask):
+def generate_conditions(df, columns):
 
-    selected = df.loc[mask]
+    conditions = []
 
-    n = len(selected)
+    for col in columns:
 
-    if n < MIN_TOTAL_N:
-        return None
+        values = pd.to_numeric(
+            df[col],
+            errors="coerce"
+        ).dropna()
 
-    split = int(len(df) * TRAIN_RATIO)
+        if len(values) < MIN_TRAIN_SAMPLES:
+            continue
 
-    train = selected[selected.index < split]
-    validation = selected[selected.index >= split]
+        # Seuils calculés à partir de la partie
+        # historique d'entraînement uniquement.
+        train_end = int(
+            len(df) * TRAIN_RATIO
+        )
 
-    if len(validation) < MIN_VALIDATION_N:
-        return None
+        train_values = pd.to_numeric(
+            df[col].iloc[:train_end],
+            errors="coerce"
+        ).dropna()
 
-    total_spikes = int(selected["spike"].sum())
+        if len(train_values) < MIN_TRAIN_SAMPLES:
+            continue
 
-    train_rate = (
-        train["spike"].mean() * 100
-        if len(train) else 0
+        thresholds = set()
+
+        for q in QUANTILES_HIGH + QUANTILES_LOW:
+
+            value = train_values.quantile(q)
+
+            if np.isfinite(value):
+                thresholds.add(round(float(value), 8))
+
+        for threshold in sorted(thresholds):
+
+            conditions.append({
+                "column": col,
+                "operator": ">=",
+                "threshold": threshold
+            })
+
+            conditions.append({
+                "column": col,
+                "operator": "<=",
+                "threshold": threshold
+            })
+
+    return conditions
+
+
+def condition_mask(df, condition):
+
+    values = pd.to_numeric(
+        df[condition["column"]],
+        errors="coerce"
     )
 
-    validation_rate = (
-        validation["spike"].mean() * 100
-    )
+    if condition["operator"] == ">=":
+        return (
+            values >= condition["threshold"]
+        ).fillna(False).to_numpy()
 
-    historical_rate = (
-        total_spikes / n * 100
-    )
-
-    return {
-        "strategie": name,
-        "N": n,
-        "spikes": total_spikes,
-        "historique": historical_rate,
-        "train": train_rate,
-        "validation": validation_rate,
-        "N_validation": len(validation)
-    }
+    return (
+        values <= condition["threshold"]
+    ).fillna(False).to_numpy()
 
 
 # ============================================================
-# CONDITIONS
+# RECHERCHE DES CONFIGURATIONS
 # ============================================================
 
-def run_analysis(dataset):
+def search_strategies(df):
+
+    log("Début de la recherche automatique...")
+
+    columns = get_feature_columns(df)
+
+    log(
+        f"{len(columns)} variables disponibles."
+    )
+
+    conditions = generate_conditions(
+        df,
+        columns
+    )
+
+    log(
+        f"{len(conditions)} conditions individuelles."
+    )
+
+    target = df["is_spike"].to_numpy(dtype=bool)
+
+    train_mask, validation_mask, test_mask = (
+        chronological_split(df)
+    )
+
+    baseline = {}
+
+    for name, split in [
+        ("train", train_mask),
+        ("validation", validation_mask),
+        ("test", test_mask)
+    ]:
+
+        n = int(split.sum())
+
+        spikes = int(
+            target[split].sum()
+        )
+
+        baseline[name] = (
+            spikes / n if n else 0
+        )
+
+    log(
+        f"Baseline train : {baseline['train']*100:.2f}%"
+    )
+
+    log(
+        f"Baseline validation : "
+        f"{baseline['validation']*100:.2f}%"
+    )
 
     results = []
 
-    valid = dataset.dropna(
-        subset=[
-            "c1_rsi4",
-            "c1_close_position"
-        ]
-    ).copy()
+    seen_masks = set()
 
-    # ========================================================
-    # V1 - NE JAMAIS SUPPRIMER
-    # ========================================================
+    single_candidates = []
 
-    v1 = (
-        (valid["c1_rsi4"] >= V1_RSI)
-        &
-        (
-            valid["c1_close_position"]
-            >= V1_CLOSE_POSITION
+    # --------------------------------------------------------
+    # TEST V1 HISTORIQUE
+    # --------------------------------------------------------
+
+    v1_mask = (
+        (df["c1_rsi_4"] >= 89) &
+        (df["c1_close_position"] >= 0.8)
+    ).fillna(False).to_numpy()
+
+    v1_stats = evaluate_mask(
+        v1_mask,
+        target,
+        train_mask,
+        validation_mask,
+        test_mask
+    )
+
+    v1_result = {
+        "strategy": "V1_REFERENCE",
+        "conditions": (
+            "c1_rsi_4>=89 AND "
+            "c1_close_position>=0.8"
+        ),
+        **v1_stats
+    }
+
+    results.append(v1_result)
+
+    log("V1 conservée comme référence.")
+
+    # --------------------------------------------------------
+    # TEST DES CONDITIONS INDIVIDUELLES
+    # --------------------------------------------------------
+
+    for index, condition in enumerate(conditions):
+
+        mask = condition_mask(
+            df,
+            condition
         )
-    )
 
-    result = evaluate(
-        valid,
-        "V1 - RSI4>=89 + close_position>=0.8",
-        v1
-    )
+        stats = evaluate_mask(
+            mask,
+            target,
+            train_mask,
+            validation_mask,
+            test_mask
+        )
 
-    if result:
+        if (
+            stats["train_n"] < MIN_TRAIN_SAMPLES or
+            stats["train_spikes"] < MIN_TRAIN_SPIKES
+        ):
+            continue
+
+        train_rate = stats["train_rate"]
+
+        lift = (
+            train_rate / baseline["train"]
+            if baseline["train"] > 0
+            else 0
+        )
+
+        label = (
+            f"{condition['column']} "
+            f"{condition['operator']} "
+            f"{condition['threshold']}"
+        )
+
+        result = {
+            "strategy": "SINGLE",
+            "conditions": label,
+            "train_lift": lift,
+            **stats
+        }
+
         results.append(result)
 
-    # ========================================================
-    # V2 - CONFIRMATION RSI5
-    # ========================================================
+        single_candidates.append({
+            "condition": condition,
+            "mask": mask,
+            "lift": lift,
+            "train_n": stats["train_n"],
+            "train_spikes": stats["train_spikes"]
+        })
 
-    for threshold in [80, 85, 87, 89, 90, 92, 95]:
-
-        mask = (
-            v1
-            & (valid["c1_rsi5"] >= threshold)
-        )
-
-        result = evaluate(
-            valid,
-            f"V2 - V1 + RSI5>={threshold}",
-            mask
-        )
-
-        if result:
-            results.append(result)
-
-    # ========================================================
-    # V3 - ACTIVITE DES TICKS
-    # ========================================================
-
-    for threshold in [0.5, 0.7, 1.0, 1.2, 1.5, 2.0]:
-
-        mask = (
-            v1
-            & (
-                valid["c1_tick_activity"]
-                >= threshold
-            )
-        )
-
-        result = evaluate(
-            valid,
-            f"V3 - V1 + tick_activity>={threshold}",
-            mask
-        )
-
-        if result:
-            results.append(result)
-
-    # ========================================================
-    # V4 - VOLATILITE
-    # ========================================================
-
-    for threshold in [0.5, 0.7, 0.9, 1.0, 1.2, 1.5, 2.0]:
-
-        mask = (
-            v1
-            & (
-                valid["c1_volatility_ratio"]
-                >= threshold
-            )
-        )
-
-        result = evaluate(
-            valid,
-            f"V4 - V1 + volatility>={threshold}",
-            mask
-        )
-
-        if result:
-            results.append(result)
-
-    # ========================================================
-    # V5 - MECHES
-    # ========================================================
-
-    for feature in [
-        "c1_upper_wick",
-        "c1_lower_wick",
-        "c2_upper_wick",
-        "c2_lower_wick"
-    ]:
-
-        for threshold in [
-            0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7
-        ]:
-
-            mask = (
-                v1
-                & (valid[feature] >= threshold)
+        if index % 100 == 0:
+            log(
+                f"Conditions testées : {index}/{len(conditions)}"
             )
 
-            result = evaluate(
-                valid,
-                f"V5 - V1 + {feature}>={threshold}",
-                mask
-            )
-
-            if result:
-                results.append(result)
-
-    # ========================================================
-    # V6 - TEMPS DEPUIS LE DERNIER SPIKE
-    # ========================================================
-
-    for minimum in [5, 10, 15, 20, 30, 40, 50, 60]:
-
-        mask = (
-            v1
-            & (
-                valid["minutes_since_spike"]
-                >= minimum
-            )
-        )
-
-        result = evaluate(
-            valid,
-            f"V6 - V1 + minutes_since_spike>={minimum}",
-            mask
-        )
-
-        if result:
-            results.append(result)
-
-    # ========================================================
-    # V7 - COMBINAISONS
-    # ========================================================
-
-    combinations = [
-        (
-            "RSI5>=87 + tick_activity>=1",
-            valid["c1_rsi5"] >= 87,
-            valid["c1_tick_activity"] >= 1
+    single_candidates.sort(
+        key=lambda x: (
+            x["lift"],
+            x["train_spikes"]
         ),
-        (
-            "RSI5>=87 + volatility>=1",
-            valid["c1_rsi5"] >= 87,
-            valid["c1_volatility_ratio"] >= 1
-        ),
-        (
-            "tick_activity>=1 + volatility>=1",
-            valid["c1_tick_activity"] >= 1,
-            valid["c1_volatility_ratio"] >= 1
-        ),
-        (
-            "upper_wick>=0.3 + lower_wick>=0.3",
-            valid["c1_upper_wick"] >= 0.3,
-            valid["c1_lower_wick"] >= 0.3
-        )
+        reverse=True
+    )
+
+    # --------------------------------------------------------
+    # RECHERCHE DES COMBINAISONS DE 2 CONDITIONS
+    # --------------------------------------------------------
+
+    top_single = single_candidates[
+        :TOP_SINGLE
     ]
 
-    for name, condition1, condition2 in combinations:
+    log(
+        f"Recherche des combinaisons de 2 "
+        f"parmi {len(top_single)} conditions."
+    )
 
-        mask = v1 & condition1 & condition2
+    for a, b in itertools.combinations(
+        top_single,
+        2
+    ):
 
-        result = evaluate(
-            valid,
-            "V7 - V1 + " + name,
-            mask
+        mask = a["mask"] & b["mask"]
+
+        key = hashlib.md5(
+            np.packbits(mask).tobytes()
+        ).hexdigest()
+
+        if key in seen_masks:
+            continue
+
+        seen_masks.add(key)
+
+        stats = evaluate_mask(
+            mask,
+            target,
+            train_mask,
+            validation_mask,
+            test_mask
         )
 
-        if result:
-            results.append(result)
+        if (
+            stats["train_n"] < MIN_TRAIN_SAMPLES or
+            stats["train_spikes"] < MIN_TRAIN_SPIKES
+        ):
+            continue
 
-    return results
+        lift = (
+            stats["train_rate"] /
+            baseline["train"]
+            if baseline["train"] > 0
+            else 0
+        )
+
+        results.append({
+            "strategy": "PAIR",
+            "conditions": (
+                f"{a['condition']['column']} "
+                f"{a['condition']['operator']} "
+                f"{a['condition']['threshold']} AND "
+                f"{b['condition']['column']} "
+                f"{b['condition']['operator']} "
+                f"{b['condition']['threshold']}"
+            ),
+            "train_lift": lift,
+            **stats
+        })
+
+    # --------------------------------------------------------
+    # RECHERCHE DES COMBINAISONS DE 3 CONDITIONS
+    # --------------------------------------------------------
+
+    top_triple = single_candidates[
+        :TOP_TRIPLE
+    ]
+
+    log(
+        f"Recherche des combinaisons de 3 "
+        f"parmi {len(top_triple)} conditions."
+    )
+
+    for a, b, c in itertools.combinations(
+        top_triple,
+        3
+    ):
+
+        mask = (
+            a["mask"] &
+            b["mask"] &
+            c["mask"]
+        )
+
+        key = hashlib.md5(
+            np.packbits(mask).tobytes()
+        ).hexdigest()
+
+        if key in seen_masks:
+            continue
+
+        seen_masks.add(key)
+
+        stats = evaluate_mask(
+            mask,
+            target,
+            train_mask,
+            validation_mask,
+            test_mask
+        )
+
+        if (
+            stats["train_n"] < MIN_TRAIN_SAMPLES or
+            stats["train_spikes"] < MIN_TRAIN_SPIKES
+        ):
+            continue
+
+        lift = (
+            stats["train_rate"] /
+            baseline["train"]
+            if baseline["train"] > 0
+            else 0
+        )
+
+        results.append({
+            "strategy": "TRIPLE",
+            "conditions": (
+                f"{a['condition']['column']} "
+                f"{a['condition']['operator']} "
+                f"{a['condition']['threshold']} AND "
+                f"{b['condition']['column']} "
+                f"{b['condition']['operator']} "
+                f"{b['condition']['threshold']} AND "
+                f"{c['condition']['column']} "
+                f"{c['condition']['operator']} "
+                f"{c['condition']['threshold']}"
+            ),
+            "train_lift": lift,
+            **stats
+        })
+
+    result_df = pd.DataFrame(results)
+
+    if len(result_df):
+
+        result_df = result_df.sort_values(
+            ["train_lift", "train_spikes"],
+            ascending=False
+        )
+
+    return result_df, baseline
 
 
 # ============================================================
-# TELEGRAM
+# SAUVEGARDE SANS ÉCRASEMENT
 # ============================================================
 
-def send_telegram(message):
+def save_results(df, results, baseline):
 
-    token = os.getenv("TELEGRAM_BOT_TOKEN")
-    chat_id = os.getenv("TELEGRAM_CHAT_ID")
+    timestamp = datetime.now(
+        timezone.utc
+    ).strftime("%Y%m%d_%H%M%S")
 
-    if not token or not chat_id:
-        print("Telegram non configuré.")
-        return
-
-    url = (
-        f"https://api.telegram.org/bot{token}/sendMessage"
+    run_dir = os.path.join(
+        RESULTS_DIR,
+        f"run_{timestamp}"
     )
 
-    data = urllib.parse.urlencode({
-        "chat_id": chat_id,
-        "text": message
-    }).encode()
+    # Sécurité : aucun dossier existant écrasé
+    suffix = 1
 
-    request = urllib.request.Request(
-        url,
-        data=data
+    original_dir = run_dir
+
+    while os.path.exists(run_dir):
+
+        run_dir = (
+            original_dir +
+            f"_{suffix}"
+        )
+
+        suffix += 1
+
+    os.makedirs(
+        run_dir,
+        exist_ok=False
     )
 
-    try:
+    # Toutes les données analysées
+    df.to_csv(
+        os.path.join(
+            run_dir,
+            "features.csv"
+        ),
+        index=False
+    )
 
-        with urllib.request.urlopen(
-            request,
-            timeout=20
-        ) as response:
+    # Toutes les configurations
+    results.to_csv(
+        os.path.join(
+            run_dir,
+            "all_strategies.csv"
+        ),
+        index=False
+    )
 
-            print("Telegram :", response.status)
+    # Top 100
+    results.head(100).to_csv(
+        os.path.join(
+            run_dir,
+            "top100.csv"
+        ),
+        index=False
+    )
 
-    except Exception as e:
+    report = {
+        "date_utc": timestamp,
+        "candles": len(df),
+        "spikes": int(df["is_spike"].sum()),
+        "global_rate": float(df["is_spike"].mean()),
+        "spike_multiplier": SPIKE_MULTIPLIER,
+        "baseline": baseline,
+        "tested_strategies": len(results),
+        "versions": [
+            "V1_REFERENCE",
+            "SINGLE",
+            "PAIR",
+            "TRIPLE"
+        ]
+    }
 
-        print("Erreur Telegram :", e)
+    with open(
+        os.path.join(
+            run_dir,
+            "report.json"
+        ),
+        "w",
+        encoding="utf-8"
+    ) as f:
+
+        json.dump(
+            report,
+            f,
+            indent=4,
+            ensure_ascii=False
+        )
+
+    log(
+        f"Résultats sauvegardés dans : {run_dir}"
+    )
+
+    return run_dir
+
+
+# ============================================================
+# RAPPORT FINAL
+# ============================================================
+
+def print_report(df, results, baseline):
+
+    print("\n")
+    print("=" * 65)
+    print("       ANALYSE BOOM1000 - AVANT SPIKE")
+    print("=" * 65)
+
+    print(
+        f"Nombre de bougies : {len(df)}"
+    )
+
+    print(
+        f"Nombre de spikes : {int(df['is_spike'].sum())}"
+    )
+
+    print(
+        f"Taux global : {df['is_spike'].mean()*100:.4f}%"
+    )
+
+    print("-" * 65)
+
+    print(
+        f"Baseline train : {baseline['train']*100:.2f}%"
+    )
+
+    print(
+        f"Baseline validation : "
+        f"{baseline['validation']*100:.2f}%"
+    )
+
+    print(
+        f"Baseline test : {baseline['test']*100:.2f}%"
+    )
+
+    print("-" * 65)
+
+    print(
+        f"Configurations retenues : {len(results)}"
+    )
+
+    if len(results):
+
+        print("\nTOP 20 CONFIGURATIONS\n")
+
+        display_columns = [
+            "strategy",
+            "conditions",
+            "train_n",
+            "train_spikes",
+            "train_rate",
+            "validation_n",
+            "validation_spikes",
+            "validation_rate",
+            "test_n",
+            "test_spikes",
+            "test_rate",
+            "train_lift"
+        ]
+
+        available = [
+            c for c in display_columns
+            if c in results.columns
+        ]
+
+        top = results.head(20)[available]
+
+        for _, row in top.iterrows():
+
+            print("-" * 65)
+
+            print(
+                "Type :",
+                row.get("strategy")
+            )
+
+            print(
+                "Condition :",
+                row.get("conditions")
+            )
+
+            print(
+                "Train :",
+                row.get("train_spikes"),
+                "/",
+                row.get("train_n"),
+                f"({row.get('train_rate', 0)*100:.2f}%)"
+            )
+
+            print(
+                "Validation :",
+                row.get("validation_spikes"),
+                "/",
+                row.get("validation_n"),
+                f"({row.get('validation_rate', 0)*100:.2f}%)"
+            )
+
+            print(
+                "Test :",
+                row.get("test_spikes"),
+                "/",
+                row.get("test_n"),
+                f"({row.get('test_rate', 0)*100:.2f}%)"
+            )
+
+            print(
+                "Gain train :",
+                f"{row.get('train_lift', 0):.2f}x"
+            )
+
+    print("\n")
+    print("=" * 65)
+    print("ANALYSE TERMINÉE")
+    print("=" * 65)
 
 
 # ============================================================
@@ -694,130 +1429,41 @@ def send_telegram(message):
 
 def main():
 
-    print("=" * 60)
-    print("BOOM1000 - ANALYSE AVANT SPIKE")
-    print("=" * 60)
+    print("\n")
+    print("BOOM1000 - RECHERCHE AUTOMATIQUE")
+    print("Analyse des deux bougies avant le spike")
+    print("RSI 1 à 5 | Ticks | Pression | Vitesse")
+    print("=" * 65)
 
-    candles = load_candles()
+    df = prepare_dataset()
 
-    ticks = load_ticks()
+    if len(df) < 300:
+        raise ValueError(
+            "Pas assez de bougies pour une analyse fiable."
+        )
 
-    data = calculate_features(
-        candles,
-        ticks
+    results, baseline = search_strategies(df)
+
+    print_report(
+        df,
+        results,
+        baseline
     )
 
-    dataset = build_dataset(data)
-
-    dataset.to_csv(
-        f"{OUTPUT_DIR}/dataset_detail.csv",
-        index=False
-    )
-
-    results = run_analysis(dataset)
-
-    ranking = pd.DataFrame(results)
-
-    if ranking.empty:
-
-        print("Aucune configuration suffisamment documentée.")
-        return
-
-    ranking = ranking.sort_values(
-        ["validation", "N_validation", "N"],
-        ascending=[False, False, False]
-    )
-
-    ranking.to_csv(
-        f"{OUTPUT_DIR}/classement_complet.csv",
-        index=False
-    )
-
-    print("\nTOP 30 CONFIGURATIONS")
-
-    print(
-        ranking.head(30).to_string(index=False)
-    )
-
-    # ========================================================
-    # RAPPORT
-    # ========================================================
-
-    total = len(dataset)
-
-    spikes = int(dataset["spike"].sum())
-
-    global_rate = (
-        spikes / total * 100
-        if total else 0
-    )
-
-    report = []
-
-    report.append(
-        "BOOM1000 - ANALYSE COMBINEE RSI + MICRO"
-    )
-
-    report.append("=" * 50)
-
-    report.append(
-        f"Date : {datetime.now(timezone.utc)}"
-    )
-
-    report.append(
-        f"Nombre de paires : {total}"
-    )
-
-    report.append(
-        f"Nombre de spikes : {spikes}"
-    )
-
-    report.append(
-        f"Taux global : {global_rate:.4f}%"
-    )
-
-    report.append(
-        f"Configurations retenues : {len(ranking)}"
-    )
-
-    report.append("\nTOP 30 CONFIGURATIONS")
-
-    report.append(
-        ranking.head(30).to_string(index=False)
-    )
-
-    report_text = "\n".join(report)
-
-    with open(
-        f"{OUTPUT_DIR}/rapport.txt",
-        "w",
-        encoding="utf-8"
-    ) as f:
-
-        f.write(report_text)
-
-    with open(
-        f"{OUTPUT_DIR}/metadata.json",
-        "w",
-        encoding="utf-8"
-    ) as f:
-
-        json.dump({
-            "version": "V1_TO_V7",
-            "global_rate": global_rate,
-            "total": total,
-            "spikes": spikes,
-            "date": datetime.now(
-                timezone.utc
-            ).isoformat()
-        }, f, indent=4)
-
-    print("\nAnalyse terminée.")
-
-    send_telegram(
-        report_text[:4000]
+    save_results(
+        df,
+        results,
+        baseline
     )
 
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        main()
+
+    except Exception as error:
+
+        print("\nERREUR :", error)
+
+        raise
