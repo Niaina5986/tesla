@@ -1,70 +1,64 @@
 import json
 import websocket
 
-URL = "wss://api.derivws.com/trading/v1/options/ws/public"
-
+URL = "wss://ws.derivws.com/websockets/v3?app_id=1089"
 
 def main():
-    print("Connexion Deriv...")
 
-    ws = websocket.create_connection(URL, timeout=30)
+    print("Connexion Deriv V3...")
 
-    print("CONNEXION REUSSIE !")
+    ws = websocket.create_connection(
+        URL,
+        timeout=60
+    )
 
+    print("CONNEXION REUSSIE")
+
+    # Recherche des symboles
     ws.send(json.dumps({
-        "active_symbols": "full",
+        "active_symbols": "brief",
+        "product_type": "basic",
         "req_id": 1
     }))
 
     while True:
-        response = json.loads(ws.recv())
+        msg = json.loads(ws.recv())
 
-        if response.get("error"):
-            raise Exception(response["error"])
+        if msg.get("error"):
+            raise Exception(msg["error"])
 
-        if response.get("msg_type") == "active_symbols":
+        if msg.get("req_id") == 1:
             break
 
-    symbols = response.get("active_symbols", [])
+    symbols = msg.get("active_symbols", [])
 
     print("Nombre de symboles :", len(symbols))
 
-    print("\nRECHERCHE BOOM :")
-
-    for item in symbols:
-        name = str(
-            item.get("underlying_symbol_name", "")
-        )
-        symbol = str(
-            item.get("underlying_symbol", "")
-        )
-
-        if "BOOM" in (name + symbol).upper():
-            print(name, "|", symbol)
-
     boom = next(
         (
-            item for item in symbols
+            s for s in symbols
             if "BOOM1000" in (
-                str(item.get("underlying_symbol", "")) +
-                str(item.get("underlying_symbol_name", ""))
+                str(s.get("symbol", "")) +
+                str(s.get("display_name", ""))
             ).upper().replace(" ", "")
         ),
         None
     )
 
     if not boom:
-        print("\nBOOM1000 INTROUVABLE")
-        print("Champs disponibles :", list(symbols[0].keys()) if symbols else [])
-        ws.close()
+        print("BOOM1000 INTROUVABLE")
+
+        for s in symbols:
+            if "BOOM" in str(s.get("display_name", "")).upper():
+                print(s)
+
         return
 
-    symbol = boom["underlying_symbol"]
+    symbol = boom["symbol"]
 
-    print("\nBOOM1000 TROUVE :", symbol)
+    print("BOOM1000 TROUVE :", symbol)
 
-    print("\nTEST HISTORIQUE M1...")
-
+    # Historique M1
     ws.send(json.dumps({
         "ticks_history": symbol,
         "end": "latest",
@@ -75,22 +69,22 @@ def main():
     }))
 
     while True:
-        response = json.loads(ws.recv())
+        msg = json.loads(ws.recv())
 
-        if response.get("error"):
-            raise Exception(response["error"])
+        if msg.get("error"):
+            raise Exception(msg["error"])
 
-        if response.get("msg_type") == "history":
+        if msg.get("req_id") == 2:
             break
 
-    candles = response.get("candles", [])
+    candles = msg.get("candles", [])
 
-    print("BOUGIES RECUES :", len(candles))
+    print("BOUGIES M1 :", len(candles))
 
     for candle in candles:
         print(candle)
 
-    print("\nTEST TERMINE !")
+    print("TEST TERMINE")
 
     ws.close()
 
