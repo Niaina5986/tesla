@@ -32,7 +32,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pandas numpy resquests
+          pip install pandas numpy requests
 
       - name: Run RSI analysis
         env:
