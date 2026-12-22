@@ -1,503 +1,612 @@
-# ==================================================
-# MARKETaux FOREX + ECONOMIE -> TELEGRAM
-# ==================================================
-
 import os
-import re
 import json
-import html
-import urllib.parse
-import urllib.request
-import urllib.error
-
+import time
+import math
+import logging
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
+import pandas as pd
+import websocket
 
-# ==================================================
+# ==========================================
 # CONFIGURATION
-# ==================================================
+# ==========================================
 
-API_URL = "https://api.marketaux.com/v1/news/all"
+SYMBOL = "BOOM1000"
+APP_ID = "1089"
 
-API_KEY = os.getenv("MARKETAUX_API_KEY", "").strip()
-BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+START_DATE = os.getenv("START_DATE", "2025-01-01")
+END_DATE = os.getenv("END_DATE", "")
 
-NEWS_LIMIT = 3
-NEWS_LANGUAGE = "en,fr"
-SEEN_FILE = "seen_ids.json"
-MAX_SAVED_IDS = 2000
+OUTPUT_DIR = "data"
 
-MADAGASCAR_TZ = ZoneInfo("Indian/Antananarivo")
+CHUNK_DAYS = 3
+PAUSE = 2.1
 
-SEARCH_QUERY = (
-    '"forex" | "foreign exchange" | "currency" | '
-    '"exchange rate" | "Federal Reserve" | "central bank" | '
-    '"European Central Bank" | "Bank of Japan" | '
-    '"Bank of England" | "interest rate" | inflation | '
-    'CPI | PCE | NFP | payrolls | unemployment | GDP | '
-    '"monetary policy" | "rate decision" | "US dollar" | '
-    'euro | "Japanese yen" | "British pound" | "bond yields"'
+SPIKE_QUANTILE = 0.995
+ROLLING_MINUTES = 10080
+PRE_SPIKE_MINUTES = 30
+
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(message)s"
 )
 
-CURRENCY_ALIASES = {
-    "USD": ["US dollar", "U.S. dollar", "dollars", "dollar"],
-    "EUR": ["euro", "euros"],
-    "GBP": ["British pound", "pound sterling", "pounds"],
-    "JPY": ["Japanese yen", "yen"],
-    "CHF": ["Swiss franc", "Swiss francs"],
-    "CAD": ["Canadian dollar", "Canadian dollars"],
-    "AUD": ["Australian dollar", "Australian dollars"],
-    "NZD": ["New Zealand dollar", "New Zealand dollars"],
-    "CNY": ["Chinese yuan", "yuan", "renminbi"],
-    "INR": ["Indian rupee", "rupee", "rupees"],
-}
+
+# ==========================================
+# DATE
+# ==========================================
+
+def to_epoch(date_text):
+
+    dt = datetime.fromisoformat(
+        date_text.replace("Z", "+00:00")
+    )
+
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+
+    return int(dt.timestamp())
 
 
-# ==================================================
-# VERIFICATION
-# ==================================================
+# ==========================================
+# CONNECTION DERIV
+# ==========================================
 
-def check_config():
+def connect():
 
-    missing = []
+    url = (
+        f"wss://ws.derivws.com/websockets/v3"
+        f"?app_id={APP_ID}"
+    )
 
-    for name, value in [
-        ("MARKETAUX_API_KEY", API_KEY),
-        ("TELEGRAM_BOT_TOKEN", BOT_TOKEN),
-        ("TELEGRAM_CHAT_ID", CHAT_ID),
-    ]:
-        if not value:
-            missing.append(name)
-
-    if missing:
-        print("Secrets manquants :", ", ".join(missing))
-        return False
-
-    return True
+    return websocket.create_connection(
+        url,
+        timeout=45
+    )
 
 
-# ==================================================
-# MEMOIRE DES ARTICLES DEJA ENVOYES
-# ==================================================
+# ==========================================
+# DOWNLOAD M1
+# ==========================================
 
-def load_seen_ids():
+def get_candles(ws, start, end):
 
-    try:
-        with open(SEEN_FILE, "r", encoding="utf-8") as file:
-            data = json.load(file)
-
-        if isinstance(data, list):
-            return set(str(item) for item in data)
-
-    except FileNotFoundError:
-        pass
-    except (OSError, json.JSONDecodeError) as error:
-        print("Erreur historique :", error)
-
-    return set()
-
-
-def save_seen_ids(seen_ids):
-
-    try:
-        saved = sorted(seen_ids)[-MAX_SAVED_IDS:]
-
-        with open(SEEN_FILE, "w", encoding="utf-8") as file:
-            json.dump(saved, file, indent=2)
-
-        print("Historique sauvegarde.")
-
-    except OSError as error:
-        print("Erreur sauvegarde :", error)
-
-
-# ==================================================
-# RECUPERATION DES ACTUALITES
-# ==================================================
-
-def get_news():
-
-    params = {
-        "api_token": API_KEY,
-        "limit": NEWS_LIMIT,
-        "language": NEWS_LANGUAGE,
-        "group_similar": "true",
-        "search": SEARCH_QUERY,
+    request = {
+        "ticks_history": SYMBOL,
+        "start": int(start),
+        "end": int(end),
+        "style": "candles",
+        "granularity": 60,
+        "count": 4320,
+        "adjust_start_time": 1
     }
 
-    url = API_URL + "?" + urllib.parse.urlencode(params)
+    ws.send(json.dumps(request))
 
-    request = urllib.request.Request(
-        url,
-        headers={"User-Agent": "MarketauxTelegramBot/1.0"}
-    )
+    deadline = time.time() + 60
 
-    try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            result = json.loads(response.read().decode("utf-8"))
+    while time.time() < deadline:
 
-        articles = result.get("data", [])
+        response = json.loads(ws.recv())
 
-        print("Articles recus :", len(articles))
+        if "error" in response:
 
-        return articles if isinstance(articles, list) else []
+            raise RuntimeError(
+                response["error"].get("message")
+            )
 
-    except urllib.error.HTTPError as error:
-        print("Erreur Marketaux HTTP :", error.code)
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
-        print("Erreur Marketaux :", error)
+        if "candles" in response:
 
-    return []
+            return response["candles"]
+
+    raise TimeoutError("Deriv timeout")
 
 
-# ==================================================
-# DATES
-# ==================================================
+def download_m1():
 
-def format_date(value):
+    start = to_epoch(START_DATE)
 
-    if not value:
-        return "Date non fournie"
+    if END_DATE:
 
-    try:
-        date = datetime.fromisoformat(
-            str(value).replace("Z", "+00:00")
+        end = to_epoch(END_DATE)
+
+    else:
+
+        end = int(
+            datetime.now(timezone.utc).timestamp()
         )
 
-        if date.tzinfo is None:
-            date = date.replace(tzinfo=timezone.utc)
+    if end <= start:
 
-        utc = date.astimezone(timezone.utc)
-        local = date.astimezone(MADAGASCAR_TZ)
+        raise ValueError("Invalid date range")
 
-        return (
-            f"UTC : {utc:%d/%m/%Y %H:%M}\n"
-            f"Madagascar : {local:%d/%m/%Y %H:%M}"
-        )
+    ws = connect()
 
-    except (ValueError, TypeError):
-        return str(value)
+    rows = []
 
-
-# ==================================================
-# DETECTION DES DEVISES
-# ==================================================
-
-def find_currencies(text):
-
-    found = set()
-    upper = text.upper()
-    lower = text.lower()
-
-    codes = [
-        "USD", "EUR", "GBP", "JPY", "CHF",
-        "CAD", "AUD", "NZD", "CNY", "INR"
-    ]
-
-    for code in codes:
-        if re.search(rf"(?<![A-Z]){code}(?![A-Z])", upper):
-            found.add(code)
-
-    for code, aliases in CURRENCY_ALIASES.items():
-
-        for alias in aliases:
-
-            pattern = r"(?<!\w)" + re.escape(alias.lower()) + r"(?!\w)"
-
-            if re.search(pattern, lower):
-                found.add(code)
-                break
-
-    return sorted(found)
-
-
-# ==================================================
-# DETECTION DES PAIRES EXPLICITES
-# ==================================================
-
-def find_explicit_pairs(text):
-
-    codes = "USD|EUR|GBP|JPY|CHF|CAD|AUD|NZD|CNY|INR"
-
-    pattern = (
-        rf"(?<![A-Z])({codes})\s*[/\-]\s*"
-        rf"({codes})(?![A-Z])"
-    )
-
-    pairs = set()
-
-    for match in re.finditer(pattern, text.upper()):
-
-        base = match.group(1)
-        quote = match.group(2)
-
-        if base != quote:
-            pairs.add(f"{base}/{quote}")
-
-    return sorted(pairs)
-
-
-# ==================================================
-# PAIRES CANDIDATES
-# ==================================================
-
-def candidate_pairs(currencies, explicit_pairs):
-
-    candidates = set()
-
-    for index, first in enumerate(currencies):
-
-        for second in currencies[index + 1:]:
-
-            pair = f"{first}/{second}"
-            reverse = f"{second}/{first}"
-
-            if pair not in explicit_pairs and reverse not in explicit_pairs:
-                candidates.add(pair)
-
-    return sorted(candidates)
-
-
-# ==================================================
-# CLASSIFICATION FOREX / ECONOMIE
-# ==================================================
-
-def classify_article(article):
-
-    title = str(article.get("title") or "")
-    description = str(
-        article.get("description")
-        or article.get("snippet")
-        or ""
-    )
-
-    text = f"{title} {description}".lower()
-
-    forex_terms = [
-        "forex", "foreign exchange", "currency",
-        "currencies", "exchange rate", "us dollar",
-        "euro", "yen", "pound sterling",
-        "fx market", "currency market"
-    ]
-
-    economic_terms = [
-        "federal reserve", "fed ", "fed's",
-        "central bank", "european central bank",
-        "ecb", "bank of japan", "boj",
-        "bank of england", "interest rate",
-        "rate decision", "inflation", "cpi",
-        "pce", "nfp", "payroll", "unemployment",
-        "jobs report", "gross domestic product",
-        "gdp", "monetary policy", "bond yield",
-        "treasury yield", "consumer prices",
-        "producer prices"
-    ]
-
-    categories = []
-
-    if any(term in text for term in forex_terms):
-        categories.append("FOREX")
-
-    if any(term in text for term in economic_terms):
-        categories.append("ECONOMIE")
-
-    if not categories:
-        return None
-
-    return " + ".join(categories)
-
-
-# ==================================================
-# ENVOI TELEGRAM
-# ==================================================
-
-def telegram_send(message):
-
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-
-    data = urllib.parse.urlencode({
-        "chat_id": CHAT_ID,
-        "text": message,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": "true",
-    }).encode("utf-8")
-
-    request = urllib.request.Request(url, data=data)
+    cursor = start
 
     try:
-        with urllib.request.urlopen(request, timeout=30) as response:
-            result = json.loads(response.read().decode("utf-8"))
 
-        if result.get("ok"):
-            return True
+        while cursor < end:
 
-        print("Erreur Telegram :", result)
+            chunk_end = min(
+                cursor + CHUNK_DAYS * 86400,
+                end
+            )
 
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError) as error:
-        print("Erreur Telegram :", error)
+            logging.info(
+                "Downloading %s",
+                datetime.fromtimestamp(
+                    cursor,
+                    timezone.utc
+                )
+            )
 
-    return False
+            candles = get_candles(
+                ws,
+                cursor,
+                chunk_end
+            )
 
+            for c in candles:
 
-# ==================================================
-# FORMATAGE DES ACTUALITES
-# ==================================================
+                epoch = int(c["epoch"])
 
-def format_news(article, category):
+                rows.append({
 
-    title = article.get("title") or "Titre non fourni"
+                    "epoch": epoch,
 
-    description = (
-        article.get("description")
-        or article.get("snippet")
-        or "Description non fournie"
+                    "datetime_utc":
+                        datetime.fromtimestamp(
+                            epoch,
+                            timezone.utc
+                        ).strftime(
+                            "%Y-%m-%d %H:%M:%S"
+                        ),
+
+                    "open": float(c["open"]),
+                    "high": float(c["high"]),
+                    "low": float(c["low"]),
+                    "close": float(c["close"])
+
+                })
+
+            cursor = chunk_end
+
+            time.sleep(PAUSE)
+
+    finally:
+
+        ws.close()
+
+    if not rows:
+
+        raise RuntimeError(
+            "No historical candles received"
+        )
+
+    df = pd.DataFrame(rows)
+
+    df = df.drop_duplicates(
+        subset=["epoch"]
     )
 
-    source = article.get("source") or "Source non fournie"
+    df = df.sort_values(
+        "epoch"
+    ).reset_index(drop=True)
 
-    article_id = article.get("uuid") or article.get("id") or "Non fourni"
-
-    article_url = article.get("url") or ""
-
-    date = format_date(article.get("published_at"))
-
-    entities = article.get("entities") or []
-
-    names = []
-    tickers = []
-
-    for entity in entities:
-
-        if not isinstance(entity, dict):
-            continue
-
-        name = entity.get("name")
-        symbol = entity.get("symbol")
-
-        if name and symbol:
-            names.append(f"{name} ({symbol})")
-        elif name:
-            names.append(str(name))
-        elif symbol:
-            names.append(str(symbol))
-
-        if symbol:
-            tickers.append(str(symbol))
-
-    full_text = " ".join([
-        str(title),
-        str(description),
-        " ".join(names),
-        " ".join(tickers),
-    ])
-
-    currencies = find_currencies(full_text)
-    explicit = find_explicit_pairs(full_text)
-    candidates = candidate_pairs(currencies, explicit)
-
-    message = (
-        f"📰 <b>ACTUALITE {html.escape(category)}</b>\n\n"
-        f"<b>Titre :</b> {html.escape(str(title))}\n\n"
-        f"<b>Description :</b> {html.escape(str(description))}\n\n"
-        f"<b>Source :</b> {html.escape(str(source))}\n"
-        f"<b>Publication :</b>\n{html.escape(date)}\n"
-        f"<b>ID :</b> {html.escape(str(article_id))}\n"
+    df.to_csv(
+        f"{OUTPUT_DIR}/BOOM1000_M1.csv",
+        index=False
     )
 
-    if names:
+    logging.info(
+        "M1 downloaded: %s candles",
+        len(df)
+    )
 
-        message += "\n<b>Entites / tickers :</b>\n"
-
-        for name in names[:10]:
-            message += f"• {html.escape(name)}\n"
-
-    message += "\n<b>Devises detectees :</b> "
-    message += ", ".join(currencies) if currencies else "Aucune"
-
-    message += "\n<b>Paires explicites :</b> "
-    message += ", ".join(explicit) if explicit else "Aucune"
-
-    message += "\n<b>Paires candidates (deduites) :</b> "
-    message += ", ".join(candidates) if candidates else "Aucune"
-
-    if article_url:
-
-        safe_url = html.escape(str(article_url), quote=True)
-
-        message += f'\n\n<a href="{safe_url}">Lire l article</a>'
-
-    return message
+    return df
 
 
-# ==================================================
-# PROGRAMME PRINCIPAL
-# ==================================================
+# ==========================================
+# CANDLE ANALYSIS
+# ==========================================
+
+def calculate_features(df):
+
+    x = df.copy()
+
+    previous_close = x["close"].shift(1)
+
+    x["range"] = (
+        x["high"] - x["low"]
+    )
+
+    x["body"] = (
+        x["close"] - x["open"]
+    )
+
+    x["body_abs"] = x["body"].abs()
+
+    x["upper_wick"] = (
+        x["high"]
+        - x[["open", "close"]].max(axis=1)
+    )
+
+    x["lower_wick"] = (
+        x[["open", "close"]].min(axis=1)
+        - x["low"]
+    )
+
+    x["direction"] = x["body"].apply(
+        lambda v:
+        "GREEN" if v > 0
+        else "RED" if v < 0
+        else "FLAT"
+    )
+
+    x["return"] = x["close"].pct_change()
+
+    x["true_range"] = pd.concat(
+        [
+            x["high"] - x["low"],
+            (x["high"] - previous_close).abs(),
+            (x["low"] - previous_close).abs()
+        ],
+        axis=1
+    ).max(axis=1)
+
+    # VOLATILITY
+
+    for period in [5, 15, 30]:
+
+        x[f"volatility_{period}"] = (
+            x["return"]
+            .rolling(period, min_periods=period)
+            .std()
+        )
+
+        x[f"range_mean_{period}"] = (
+            x["range"]
+            .rolling(period, min_periods=period)
+            .mean()
+        )
+
+    # SPEED PROXY
+
+    x["speed_1m"] = (
+        x["close"] - previous_close
+    ).abs()
+
+    for period in [5, 15, 30]:
+
+        x[f"speed_mean_{period}"] = (
+            x["speed_1m"]
+            .rolling(period, min_periods=period)
+            .mean()
+        )
+
+    # CANDLE COUNTS
+
+    for period in [5, 10, 15, 30]:
+
+        x[f"green_count_{period}"] = (
+            (x["body"] > 0)
+            .rolling(period)
+            .sum()
+        )
+
+        x[f"red_count_{period}"] = (
+            (x["body"] < 0)
+            .rolling(period)
+            .sum()
+        )
+
+    # WICK RATIOS
+
+    x["upper_wick_ratio"] = (
+        x["upper_wick"]
+        / x["range"].replace(0, float("nan"))
+    )
+
+    x["lower_wick_ratio"] = (
+        x["lower_wick"]
+        / x["range"].replace(0, float("nan"))
+    )
+
+    # SPIKE THRESHOLD
+
+    x["spike_threshold"] = (
+        x["range"]
+        .shift(1)
+        .rolling(
+            ROLLING_MINUTES,
+            min_periods=300
+        )
+        .quantile(SPIKE_QUANTILE)
+    )
+
+    x["is_green_spike"] = (
+        (x["body"] > 0)
+        & x["spike_threshold"].notna()
+        & (
+            x["range"]
+            >= x["spike_threshold"]
+        )
+    )
+
+    # RELATIVE CHANGES
+
+    x["range_vs_30m"] = (
+        x["range"]
+        / x["range_mean_30"].replace(0, float("nan"))
+    )
+
+    x["speed_vs_15m"] = (
+        x["speed_1m"]
+        / x["speed_mean_15"].replace(0, float("nan"))
+    )
+
+    return x
+
+
+# ==========================================
+# PRE-SPIKE ANALYSIS
+# ==========================================
+
+def analyze_spikes(features):
+
+    spike_positions = features.index[
+        features["is_green_spike"]
+    ].tolist()
+
+    before_rows = []
+    spike_rows = []
+
+    metrics = [
+
+        "range",
+        "body_abs",
+
+        "upper_wick",
+        "lower_wick",
+
+        "volatility_5",
+        "volatility_15",
+        "volatility_30",
+
+        "speed_1m",
+        "speed_mean_5",
+        "speed_mean_15",
+
+        "range_mean_5",
+        "range_mean_15",
+        "range_mean_30",
+
+        "range_vs_30m",
+        "speed_vs_15m",
+
+        "green_count_5",
+        "red_count_5",
+
+        "green_count_15",
+        "red_count_15"
+
+    ]
+
+    for event_id, position in enumerate(
+        spike_positions,
+        start=1
+    ):
+
+        spike = features.iloc[position]
+
+        spike_rows.append({
+
+            "event_id": event_id,
+
+            "datetime_utc":
+                spike["datetime_utc"],
+
+            "open": spike["open"],
+            "high": spike["high"],
+            "low": spike["low"],
+            "close": spike["close"],
+
+            "spike_range": spike["range"],
+
+            "spike_body": spike["body"],
+
+            "threshold":
+                spike["spike_threshold"]
+
+        })
+
+        first = max(
+            0,
+            position - PRE_SPIKE_MINUTES
+        )
+
+        for j in range(first, position):
+
+            row = features.iloc[j]
+
+            record = {
+
+                "event_id": event_id,
+
+                "spike_datetime":
+                    spike["datetime_utc"],
+
+                "candle_datetime":
+                    row["datetime_utc"],
+
+                "minutes_before_spike":
+                    position - j
+
+            }
+
+            for metric in metrics:
+
+                record[metric] = row[metric]
+
+            before_rows.append(record)
+
+    # SPIKES
+
+    pd.DataFrame(
+        spike_rows
+    ).to_csv(
+        f"{OUTPUT_DIR}/SPIKES.csv",
+        index=False
+    )
+
+    # BEFORE SPIKES
+
+    before = pd.DataFrame(
+        before_rows
+    )
+
+    before.to_csv(
+        f"{OUTPUT_DIR}/BEFORE_SPIKES.csv",
+        index=False
+    )
+
+    # PROFILE
+
+    if not before.empty:
+
+        profile = before.groupby(
+            "minutes_before_spike"
+        )[metrics].mean()
+
+        profile.to_csv(
+            f"{OUTPUT_DIR}/PRE_SPIKE_PROFILE.csv"
+        )
+
+    # NORMAL VS PRE-SPIKE
+
+    marked = features.copy()
+
+    marked["before_spike"] = False
+
+    for position in spike_positions:
+
+        first = max(
+            0,
+            position - PRE_SPIKE_MINUTES
+        )
+
+        if position > first:
+
+            marked.loc[
+                marked.index[first:position],
+                "before_spike"
+            ] = True
+
+    compare_metrics = [
+
+        "range",
+        "body_abs",
+
+        "upper_wick",
+        "lower_wick",
+
+        "volatility_5",
+        "volatility_15",
+
+        "speed_1m",
+        "speed_mean_15",
+
+        "range_mean_15"
+
+    ]
+
+    comparison = marked.groupby(
+        "before_spike"
+    )[compare_metrics].mean()
+
+    comparison.to_csv(
+        f"{OUTPUT_DIR}/NORMAL_VS_PRE_SPIKE.csv"
+    )
+
+    logging.info(
+        "Green spikes detected: %s",
+        len(spike_positions)
+    )
+
+    return len(spike_positions)
+
+
+# ==========================================
+# MAIN
+# ==========================================
 
 def main():
 
-    print("Demarrage du bot...")
+    logging.info("BOOM1000 M1 ANALYSIS STARTED")
 
-    if not check_config():
-        return
+    df = download_m1()
 
-    seen_ids = load_seen_ids()
-    articles = get_news()
+    features = calculate_features(df)
 
-    if not articles:
-        print("Aucune actualite recue.")
-        return
+    features.to_csv(
+        f"{OUTPUT_DIR}/CANDLE_FEATURES.csv",
+        index=False
+    )
 
-    sent = 0
-    skipped = 0
+    spike_count = analyze_spikes(
+        features
+    )
 
-    for article in articles:
+    with open(
+        f"{OUTPUT_DIR}/REPORT.txt",
+        "w",
+        encoding="utf-8"
+    ) as report:
 
-        if not isinstance(article, dict):
-            continue
+        report.write(
+            "BOOM1000 M1 PRE-SPIKE REPORT\n"
+        )
 
-        article_id = str(
-            article.get("uuid") or article.get("id") or ""
-        ).strip()
+        report.write(
+            f"Candles: {len(features)}\n"
+        )
 
-        if not article_id:
-            skipped += 1
-            continue
+        report.write(
+            f"Green spikes: {spike_count}\n"
+        )
 
-        if article_id in seen_ids:
-            print("Doublon ignore :", article_id)
-            skipped += 1
-            continue
+        report.write(
+            f"Start: {START_DATE}\n"
+        )
 
-        category = classify_article(article)
+        report.write(
+            f"End: {END_DATE or 'NOW UTC'}\n"
+        )
 
-        if not category:
-            print("Hors sujet :", article.get("title", "Sans titre"))
-            skipped += 1
-            continue
+        report.write(
+            "Spike threshold: rolling 99.5% quantile\n"
+        )
 
-        message = format_news(article, category)
+        report.write(
+            "Pre-spike observation: 30 minutes\n"
+        )
 
-        if telegram_send(message):
+        report.write(
+            "Speed is an OHLC proxy; real tick speed and "
+            "slippage require additional data.\n"
+        )
 
-            seen_ids.add(article_id)
-            sent += 1
+    logging.info(
+        "ANALYSIS COMPLETED"
+    )
 
-            print("Article envoye :", article_id)
-
-        else:
-
-            print("Echec Telegram :", article_id)
-
-    save_seen_ids(seen_ids)
-
-    print(f"Termine : {sent} envoye(s), {skipped} ignore(s).")
-
-
-# ==================================================
-# POINT D'ENTREE
-# ==================================================
 
 if __name__ == "__main__":
+
     main()
