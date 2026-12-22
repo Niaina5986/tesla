@@ -1,353 +1,267 @@
+#!/usr/bin/env python3
+# ============================================================
+# BOOM1000 - MICROANALYSE M1 DES 2 BOUGIES AVANT SPIKE
+# Deriv Public WebSocket + CSV + Telegram
+# Lecture seule : aucun ordre de trading.
+# ============================================================
+
 import os
+import csv
 import json
 import time
-import csv
+import math
 import statistics
-import urllib.request
+import logging
 import urllib.parse
+import urllib.request
 
+from pathlib import Path
 from datetime import datetime, timezone
+
 from websocket import create_connection
 
 
 # ============================================================
-# 1. CONFIGURATION
+# CONFIGURATION
 # ============================================================
 
-SYMBOL = "BOOM1000"
+SYMBOL = os.getenv("DERIV_SYMBOL", "BOOM1000")
 
-GRANULARITY = 60
 CANDLE_COUNT = 2000
+GRANULARITY = 60
 
-SPIKE_MULTIPLIER = 3.0
+WS_URL = "wss://api.derivws.com/trading/v1/options/ws/public"
+
+# Détection statistique du spike
 BASELINE_CANDLES = 30
-MIN_BASELINE = 10
+SPIKE_MULTIPLIER = 3.0
 
-DERIV_WS = (
-    "wss://api.derivws.com/trading/v1/options/ws/public"
+# Dossier de sortie
+BASE_DIR = Path(__file__).resolve().parent
+
+# NOMS EXACTS ATTENDUS PAR GITHUB ACTIONS
+CANDLES_FILE = BASE_DIR / "boom1000_candles.csv"
+SPIKES_FILE = BASE_DIR / "boom1000_spikes.csv"
+STATISTICS_FILE = BASE_DIR / "boom1000_statistics.csv"
+
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
 
-TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
-
-CSV_MICRO = "prespike_microscopic.csv"
-CSV_SCENARIOS = "prespike_scenarios.csv"
-CSV_COMPARE = "prespike_comparison.csv"
-CSV_STATS = "prespike_statistics.csv"
-
 
 # ============================================================
-# 2. OUTILS MATHEMATIQUES
+# UTILITAIRES
 # ============================================================
 
 def safe_div(a, b):
-
-    if abs(b) < 1e-12:
+    if b is None or b == 0:
         return 0.0
-
     return a / b
 
 
-def percentage(new, old):
+def safe_float(value, default=0.0):
+    try:
+        result = float(value)
+        if math.isfinite(result):
+            return result
+    except (TypeError, ValueError):
+        pass
+    return default
 
-    if abs(old) < 1e-12:
-        return 0.0
 
-    return ((new - old) / abs(old)) * 100
-
-
-def mean(values):
-
+def average(values):
+    values = [v for v in values if math.isfinite(v)]
     return statistics.mean(values) if values else 0.0
 
 
 def median(values):
-
+    values = [v for v in values if math.isfinite(v)]
     return statistics.median(values) if values else 0.0
 
 
-def stdev(values):
-
-    if len(values) < 2:
+def pct_change(current, previous):
+    if previous == 0:
         return 0.0
+    return ((current - previous) / previous) * 100.0
 
-    return statistics.pstdev(values)
 
-
-def timestamp_string(timestamp):
-
+def candle_time(epoch):
     return datetime.fromtimestamp(
-        timestamp,
-        timezone.utc
+        epoch, timezone.utc
     ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 # ============================================================
-# 3. EXPORT CSV
+# CONNEXION DERIV
 # ============================================================
 
-def write_csv(filename, rows):
+def connect_deriv():
 
-    if not rows:
-
-        print(f"Aucune donnée : {filename}")
-        return
-
-    with open(
-        filename,
-        "w",
-        newline="",
-        encoding="utf-8"
-    ) as file:
-
-        writer = csv.DictWriter(
-            file,
-            fieldnames=list(rows[0].keys())
-        )
-
-        writer.writeheader()
-        writer.writerows(rows)
-
-    print(f"CSV créé : {filename}")
-
-
-# ============================================================
-# 4. CONNEXION DERIV
-# ============================================================
-
-def get_candles():
-
-    print("Connexion à Deriv...")
+    logging.info("Connexion à Deriv...")
 
     ws = create_connection(
-        DERIV_WS,
-        timeout=30
+        WS_URL,
+        timeout=30,
+        enable_multithread=True,
+        origin="https://app.deriv.com"
     )
 
-    try:
+    logging.info("Connexion Deriv établie.")
 
-        request = {
+    return ws
 
-            "ticks_history": SYMBOL,
 
-            # PARAMETRE CORRIGE
-            "adjust_start_time": 1,
+def request_candles(ws):
 
-            "count": CANDLE_COUNT,
+    payload = {
+        "ticks_history": SYMBOL,
+        "adjust_start_time": 1,
+        "count": CANDLE_COUNT,
+        "end": "latest",
+        "style": "candles",
+        "granularity": GRANULARITY
+    }
 
-            "end": "latest",
+    ws.send(json.dumps(payload))
 
-            "style": "candles",
+    deadline = time.time() + 60
 
-            "granularity": GRANULARITY
-        }
+    while time.time() < deadline:
 
-        ws.send(json.dumps(request))
+        raw = ws.recv()
+        data = json.loads(raw)
 
-        deadline = time.time() + 30
+        if "error" in data:
+            error = data["error"]
+            raise RuntimeError(
+                "Erreur Deriv : "
+                + str(error.get("code"))
+                + " - "
+                + str(error.get("message"))
+            )
 
-        while time.time() < deadline:
+        if "candles" not in data:
+            continue
 
-            response = json.loads(ws.recv())
+        candles = []
 
-            if response.get("error"):
+        for item in data["candles"]:
 
-                error = response["error"]
+            candle = {
+                "epoch": int(item["epoch"]),
+                "open": safe_float(item["open"]),
+                "high": safe_float(item["high"]),
+                "low": safe_float(item["low"]),
+                "close": safe_float(item["close"])
+            }
 
-                raise Exception(
-                    error.get(
-                        "message",
-                        "Erreur Deriv"
-                    )
-                )
+            if candle["high"] < candle["low"]:
+                continue
 
-            if "candles" in response:
+            candles.append(candle)
 
-                candles = []
+        candles.sort(key=lambda x: x["epoch"])
 
-                for item in response["candles"]:
+        # Éliminer la bougie M1 en cours de formation.
+        current_minute = int(time.time() // 60) * 60
 
-                    o = float(item["open"])
-                    h = float(item["high"])
-                    l = float(item["low"])
-                    c = float(item["close"])
+        candles = [
+            c for c in candles
+            if c["epoch"] < current_minute
+        ]
 
-                    if h < l:
-                        continue
+        if not candles:
+            raise RuntimeError("Aucune bougie M1 clôturée reçue.")
 
-                    candles.append({
+        # Éliminer les doublons
+        unique = {}
 
-                        "epoch": int(item["epoch"]),
+        for candle in candles:
+            unique[candle["epoch"]] = candle
 
-                        "open": o,
-                        "high": h,
-                        "low": l,
-                        "close": c
+        candles = list(unique.values())
+        candles.sort(key=lambda x: x["epoch"])
 
-                    })
-
-                candles.sort(
-                    key=lambda x: x["epoch"]
-                )
-
-                unique = {}
-
-                for candle in candles:
-
-                    unique[candle["epoch"]] = candle
-
-                candles = list(unique.values())
-
-                if len(candles) < BASELINE_CANDLES + 3:
-
-                    raise Exception(
-                        "Historique insuffisant."
-                    )
-
-                print(
-                    "Bougies reçues :",
-                    len(candles)
-                )
-
-                return candles
-
-        raise TimeoutError(
-            "Aucune réponse reçue de Deriv."
+        logging.info(
+            "%s bougies M1 récupérées.",
+            len(candles)
         )
 
-    finally:
+        return candles
 
-        ws.close()
+    raise TimeoutError("Délai dépassé pendant la récupération des bougies.")
 
 
 # ============================================================
-# 5. MICROSCOPIE D'UNE BOUGIE
+# ANALYSE D'UNE BOUGIE
 # ============================================================
 
-def microscope(candle, previous_close=None):
+def analyze_single_candle(candle):
 
     o = candle["open"]
     h = candle["high"]
     l = candle["low"]
     c = candle["close"]
 
-    # Amplitude
     amplitude = max(0.0, h - l)
-
-    # Corps
     body_signed = c - o
     body = abs(body_signed)
 
-    # Mèches
-    upper_wick = max(
-        0.0,
-        h - max(o, c)
-    )
+    upper_wick = max(0.0, h - max(o, c))
+    lower_wick = max(0.0, min(o, c) - l)
 
-    lower_wick = max(
-        0.0,
-        min(o, c) - l
-    )
-
-    total_wicks = upper_wick + lower_wick
-
-    # Direction
-    if c > o:
-
+    if body_signed > 0:
         direction = "GREEN"
-
-    elif c < o:
-
+    elif body_signed < 0:
         direction = "RED"
-
     else:
-
         direction = "DOJI"
 
-    # Saut depuis la clôture précédente
-    gap = 0.0
-
-    if previous_close is not None:
-
-        gap = o - previous_close
-
     return {
-
-        "direction": direction,
+        "epoch": candle["epoch"],
+        "datetime_utc": candle_time(candle["epoch"]),
 
         "open": o,
         "high": h,
         "low": l,
         "close": c,
 
+        "direction": direction,
+
         "amplitude": amplitude,
-
         "body": body,
-
         "body_signed": body_signed,
 
         "upper_wick": upper_wick,
-
         "lower_wick": lower_wick,
 
-        "total_wicks": total_wicks,
+        "body_pct": safe_div(body, amplitude) * 100,
+        "upper_wick_pct": safe_div(upper_wick, amplitude) * 100,
+        "lower_wick_pct": safe_div(lower_wick, amplitude) * 100,
 
-        "body_pct": safe_div(
-            body,
-            amplitude
-        ) * 100,
+        "close_position": safe_div(c - l, amplitude),
 
-        "upper_wick_pct": safe_div(
-            upper_wick,
-            amplitude
-        ) * 100,
+        "upper_wick_body_ratio": safe_div(upper_wick, body),
+        "lower_wick_body_ratio": safe_div(lower_wick, body),
 
-        "lower_wick_pct": safe_div(
-            lower_wick,
-            amplitude
-        ) * 100,
+        "wick_total": upper_wick + lower_wick,
 
-        "close_position_pct": safe_div(
-            c - l,
-            amplitude
-        ) * 100,
-
-        "wick_balance": (
-            upper_wick - lower_wick
-        ),
-
-        "body_to_wicks": safe_div(
-            body,
-            total_wicks
-        ),
-
-        "range_body_ratio": safe_div(
-            amplitude,
-            body
-        ),
-
-        "gap": gap,
-
-        "price_change_pct": percentage(
-            c - o,
-            o
-        )
-
+        "body_to_range": safe_div(body, amplitude)
     }
 
 
 # ============================================================
-# 6. ANALYSE MECANIQUE DES DEUX BOUGIES
+# ANALYSE MICROSCOPIQUE DES 2 BOUGIES
 # ============================================================
 
-def analyze_pair(candle2, candle1):
+def analyze_pair(candle_2, candle_1, outcome):
 
-    a = microscope(candle2)
-
-    b = microscope(
-        candle1,
-        previous_close=candle2["close"]
-    )
+    a = analyze_single_candle(candle_2)
+    b = analyze_single_candle(candle_1)
 
     r2 = a["amplitude"]
     r1 = b["amplitude"]
@@ -355,863 +269,686 @@ def analyze_pair(candle2, candle1):
     body2 = a["body"]
     body1 = b["body"]
 
-    close2 = candle2["close"]
-    close1 = candle1["close"]
+    displacement = b["close"] - a["close"]
 
-    high2 = candle2["high"]
-    high1 = candle1["high"]
+    jump = b["open"] - a["close"]
 
-    low2 = candle2["low"]
-    low1 = candle1["low"]
+    speed_2 = a["body_signed"]
+    speed_1 = b["body_signed"]
 
-    # --------------------------------------------------------
-    # AMPLITUDE
-    # --------------------------------------------------------
+    acceleration = speed_1 - speed_2
 
-    amplitude_change = percentage(
-        r1,
-        r2
-    )
+    volatility = statistics.pstdev([r2, r1])
 
-    body_change = percentage(
-        body1,
-        body2
-    )
+    amplitude_change = pct_change(r1, r2)
 
-    # --------------------------------------------------------
-    # DEPLACEMENT
-    # --------------------------------------------------------
+    body_change = pct_change(body1, body2)
 
-    displacement = close1 - close2
+    if r1 > r2:
+        expansion = True
+        compression = False
+        mechanical_state = "EXPANSION"
 
-    # --------------------------------------------------------
-    # VITESSE ET ACCELERATION
-    # --------------------------------------------------------
+    elif r1 < r2:
+        expansion = False
+        compression = True
+        mechanical_state = "COMPRESSION"
 
-    speed2 = candle2["close"] - candle2["open"]
-
-    speed1 = candle1["close"] - candle1["open"]
-
-    acceleration = speed1 - speed2
-
-    speed_change = percentage(
-        abs(speed1),
-        abs(speed2)
-    )
-
-    # --------------------------------------------------------
-    # VOLATILITE
-    # --------------------------------------------------------
-
-    volatility = stdev([
-        r2,
-        r1
-    ])
-
-    average_range = mean([
-        r2,
-        r1
-    ])
-
-    volatility_pct = safe_div(
-        volatility,
-        average_range
-    ) * 100
-
-    # --------------------------------------------------------
-    # COMPRESSION ET EXPANSION
-    # --------------------------------------------------------
-
-    compression = r1 < r2
-
-    expansion = r1 > r2
-
-    compression_pct = max(
-        0.0,
-        percentage(r2 - r1, r2)
-    )
-
-    expansion_pct = max(
-        0.0,
-        percentage(r1 - r2, r2)
-    )
-
-    # --------------------------------------------------------
-    # SAUTS DE PRIX
-    # --------------------------------------------------------
-
-    gap = candle1["open"] - candle2["close"]
-
-    high_break = max(
-        0.0,
-        high1 - high2
-    )
-
-    low_break = max(
-        0.0,
-        low2 - low1
-    )
-
-    # --------------------------------------------------------
-    # CHEVAUCHEMENT
-    # --------------------------------------------------------
+    else:
+        expansion = False
+        compression = False
+        mechanical_state = "STABLE"
 
     overlap = max(
         0.0,
-        min(high1, high2) - max(low1, low2)
+        min(a["high"], b["high"]) -
+        max(a["low"], b["low"])
     )
 
     overlap_pct = safe_div(
         overlap,
-        min(r1, r2)
+        min(r2, r1)
     ) * 100
 
-    # --------------------------------------------------------
-    # DISTANCE ENTRE LES EXTREMES
-    # --------------------------------------------------------
+    high_break = b["high"] > a["high"]
+    low_break = b["low"] < a["low"]
 
-    high_distance = high1 - high2
-
-    low_distance = low1 - low2
-
-    # --------------------------------------------------------
-    # VARIATION DES MECHES
-    # --------------------------------------------------------
+    close_above_previous_high = b["close"] > a["high"]
+    close_below_previous_low = b["close"] < a["low"]
 
     wick_change = (
-        b["total_wicks"] -
-        a["total_wicks"]
+        b["wick_total"] - a["wick_total"]
     )
-
-    upper_wick_change = (
-        b["upper_wick"] -
-        a["upper_wick"]
-    )
-
-    lower_wick_change = (
-        b["lower_wick"] -
-        a["lower_wick"]
-    )
-
-    # --------------------------------------------------------
-    # PRESSION
-    # --------------------------------------------------------
 
     bullish_pressure = (
-        max(0, speed2) +
-        max(0, speed1)
+        a["lower_wick"] + b["lower_wick"]
     )
 
     bearish_pressure = (
-        abs(min(0, speed2)) +
-        abs(min(0, speed1))
+        a["upper_wick"] + b["upper_wick"]
     )
 
-    pressure_balance = (
-        bullish_pressure -
-        bearish_pressure
+    direction_signature = (
+        a["direction"] + "_" + b["direction"]
     )
-
-    # --------------------------------------------------------
-    # SIGNATURE
-    # --------------------------------------------------------
 
     signature = (
-        f"{a['direction']}_{b['direction']}"
+        direction_signature + "_" + mechanical_state
     )
-
-    if compression:
-
-        signature += "_COMPRESSION"
-
-    elif expansion:
-
-        signature += "_EXPANSION"
-
-    else:
-
-        signature += "_STABLE"
 
     return {
 
-        "direction_m2": a["direction"],
-        "direction_m1": b["direction"],
+        "datetime_candle_minus_2": a["datetime_utc"],
+        "datetime_candle_minus_1": b["datetime_utc"],
 
+        "outcome": outcome,
+
+        # Direction
+        "direction_minus_2": a["direction"],
+        "direction_minus_1": b["direction"],
         "signature": signature,
 
-        # BOUGIE -2
-        "m2_open": a["open"],
-        "m2_high": a["high"],
-        "m2_low": a["low"],
-        "m2_close": a["close"],
+        # OHLC bougie -2
+        "open_minus_2": a["open"],
+        "high_minus_2": a["high"],
+        "low_minus_2": a["low"],
+        "close_minus_2": a["close"],
 
-        "m2_amplitude": r2,
-        "m2_body": body2,
+        # OHLC bougie -1
+        "open_minus_1": b["open"],
+        "high_minus_1": b["high"],
+        "low_minus_1": b["low"],
+        "close_minus_1": b["close"],
 
-        "m2_upper_wick": a["upper_wick"],
-        "m2_lower_wick": a["lower_wick"],
-
-        "m2_body_pct": a["body_pct"],
-
-        "m2_upper_wick_pct": a["upper_wick_pct"],
-
-        "m2_lower_wick_pct": a["lower_wick_pct"],
-
-        "m2_close_position_pct": a["close_position_pct"],
-
-        # BOUGIE -1
-        "m1_open": b["open"],
-        "m1_high": b["high"],
-        "m1_low": b["low"],
-        "m1_close": b["close"],
-
-        "m1_amplitude": r1,
-        "m1_body": body1,
-
-        "m1_upper_wick": b["upper_wick"],
-        "m1_lower_wick": b["lower_wick"],
-
-        "m1_body_pct": b["body_pct"],
-
-        "m1_upper_wick_pct": b["upper_wick_pct"],
-
-        "m1_lower_wick_pct": b["lower_wick_pct"],
-
-        "m1_close_position_pct": b["close_position_pct"],
-
-        # AMPLITUDE
+        # Amplitudes
+        "amplitude_minus_2": r2,
+        "amplitude_minus_1": r1,
         "amplitude_change_pct": amplitude_change,
 
+        # Corps
+        "body_minus_2": body2,
+        "body_minus_1": body1,
         "body_change_pct": body_change,
 
-        # COMPRESSION
-        "compression": compression,
+        "body_signed_minus_2": speed_2,
+        "body_signed_minus_1": speed_1,
 
-        "expansion": expansion,
+        # Mèches
+        "upper_wick_minus_2": a["upper_wick"],
+        "upper_wick_minus_1": b["upper_wick"],
 
-        "compression_pct": compression_pct,
+        "lower_wick_minus_2": a["lower_wick"],
+        "lower_wick_minus_1": b["lower_wick"],
 
-        "expansion_pct": expansion_pct,
+        "upper_wick_pct_minus_2": a["upper_wick_pct"],
+        "upper_wick_pct_minus_1": b["upper_wick_pct"],
 
-        # VITESSE
-        "speed_m2": speed2,
+        "lower_wick_pct_minus_2": a["lower_wick_pct"],
+        "lower_wick_pct_minus_1": b["lower_wick_pct"],
 
-        "speed_m1": speed1,
+        "body_pct_minus_2": a["body_pct"],
+        "body_pct_minus_1": b["body_pct"],
 
-        "speed_change_pct": speed_change,
+        "wick_total_minus_2": a["wick_total"],
+        "wick_total_minus_1": b["wick_total"],
 
-        "acceleration": acceleration,
+        # Volatilité et vitesse
+        "volatility_2_candles": volatility,
+
+        "speed_minus_2": speed_2,
+        "speed_minus_1": speed_1,
+
+        "acceleration_proxy": acceleration,
 
         "displacement": displacement,
+        "jump": jump,
 
-        # VOLATILITE
-        "volatility": volatility,
+        # Compression / expansion
+        "expansion": expansion,
+        "compression": compression,
+        "mechanical_state": mechanical_state,
 
-        "volatility_pct": volatility_pct,
-
-        "average_range": average_range,
-
-        # SAUTS
-        "gap": gap,
-
-        "high_break": high_break,
-
-        "low_break": low_break,
-
-        # DISTANCES
-        "high_distance": high_distance,
-
-        "low_distance": low_distance,
-
+        # Chevauchement
         "overlap": overlap,
-
         "overlap_pct": overlap_pct,
 
-        # MECHES
+        # Cassures
+        "high_break": high_break,
+        "low_break": low_break,
+
+        "close_above_previous_high": close_above_previous_high,
+        "close_below_previous_low": close_below_previous_low,
+
+        # Pression
         "wick_change": wick_change,
-
-        "upper_wick_change": upper_wick_change,
-
-        "lower_wick_change": lower_wick_change,
-
-        # PRESSION
         "bullish_pressure": bullish_pressure,
-
         "bearish_pressure": bearish_pressure,
 
-        "pressure_balance": pressure_balance
-
+        "pressure_difference": (
+            bullish_pressure - bearish_pressure
+        )
     }
 
 
 # ============================================================
-# 7. DETECTION DES SPIKES
+# DÉTECTION DES SPIKES
 # ============================================================
 
 def detect_spike(candles, index):
 
-    current = candles[index]
+    current = analyze_single_candle(candles[index])
 
-    # Spike vert uniquement
-    if current["close"] <= current["open"]:
-
-        return False
+    if current["direction"] != "GREEN":
+        return False, 0.0
 
     previous_ranges = []
 
-    start = max(
-        0,
-        index - BASELINE_CANDLES
-    )
+    start = max(0, index - BASELINE_CANDLES)
 
     for j in range(start, index):
 
-        amplitude = (
-            candles[j]["high"] -
-            candles[j]["low"]
-        )
+        previous = analyze_single_candle(candles[j])
 
-        if amplitude > 0:
+        if previous["amplitude"] > 0:
+            previous_ranges.append(previous["amplitude"])
 
-            previous_ranges.append(amplitude)
+    if len(previous_ranges) < 10:
+        return False, 0.0
 
-    if len(previous_ranges) < MIN_BASELINE:
+    baseline = median(previous_ranges)
 
-        return False
+    threshold = baseline * SPIKE_MULTIPLIER
 
-    threshold = (
-        median(previous_ranges) *
-        SPIKE_MULTIPLIER
-    )
+    detected = current["amplitude"] >= threshold
 
-    current_amplitude = (
-        current["high"] -
-        current["low"]
-    )
-
-    return current_amplitude >= threshold
+    return detected, threshold
 
 
 # ============================================================
-# 8. CONSTRUCTION DES ANALYSES
+# ANALYSE COMPLÈTE
 # ============================================================
 
-def build_analysis(candles):
+def analyze_all(candles):
 
-    microscopic = []
+    candle_records = []
+    spike_records = []
+    pair_records = []
 
-    comparisons = []
+    logging.info("Début de l'analyse microscopique.")
+
+    analyzed_candles = [
+        analyze_single_candle(c)
+        for c in candles
+    ]
+
+    for row in analyzed_candles:
+        candle_records.append(row)
 
     for i in range(BASELINE_CANDLES, len(candles)):
 
-        # Les deux bougies précédant la candidate
-        candle2 = candles[i - 2]
+        # Les deux bougies AVANT le candidat
+        candle_minus_2 = candles[i - 2]
+        candle_minus_1 = candles[i - 1]
 
-        candle1 = candles[i - 1]
+        detected, threshold = detect_spike(candles, i)
 
-        candidate = candles[i]
+        outcome = "SPIKE" if detected else "NO_SPIKE"
 
         pair = analyze_pair(
-            candle2,
-            candle1
+            candle_minus_2,
+            candle_minus_1,
+            outcome
         )
 
-        is_spike = detect_spike(
-            candles,
-            i
+        pair["candidate_datetime"] = candle_time(
+            candles[i]["epoch"]
         )
 
-        candidate_range = (
-            candidate["high"] -
-            candidate["low"]
+        pair["candidate_amplitude"] = (
+            analyzed_candles[i]["amplitude"]
         )
 
-        candidate_body = abs(
-            candidate["close"] -
-            candidate["open"]
+        pair["candidate_body"] = (
+            analyzed_candles[i]["body"]
         )
 
-        row = {
+        pair["spike_threshold"] = threshold
 
-            "spike_time": timestamp_string(
-                candidate["epoch"]
-            ),
+        pair_records.append(pair)
 
-            "candle_m2_time": timestamp_string(
-                candle2["epoch"]
-            ),
+        if detected:
 
-            "candle_m1_time": timestamp_string(
-                candle1["epoch"]
-            ),
+            spike = dict(analyzed_candles[i])
 
-            "result": (
-                "SPIKE" if is_spike
-                else "NO_SPIKE"
-            ),
+            spike["spike_threshold"] = threshold
 
-            **pair,
+            spike["candidate_index"] = i
 
-            "outcome_amplitude": candidate_range,
+            spike_records.append(spike)
 
-            "outcome_body": candidate_body
+    logging.info(
+        "Bougies : %s | Paires : %s | Spikes : %s",
+        len(candle_records),
+        len(pair_records),
+        len(spike_records)
+    )
 
-        }
-
-        microscopic.append(row)
-
-        comparisons.append({
-
-            "spike_time": row["spike_time"],
-
-            "signature": pair["signature"],
-
-            "result": row["result"],
-
-            "m2_amplitude": pair["m2_amplitude"],
-
-            "m1_amplitude": pair["m1_amplitude"],
-
-            "amplitude_change_pct": (
-                pair["amplitude_change_pct"]
-            ),
-
-            "volatility": pair["volatility"],
-
-            "compression": pair["compression"],
-
-            "expansion": pair["expansion"],
-
-            "acceleration": pair["acceleration"],
-
-            "displacement": pair["displacement"]
-
-        })
-
-    return microscopic, comparisons
+    return candle_records, spike_records, pair_records
 
 
 # ============================================================
-# 9. STATISTIQUES DES SCENARIOS
+# STATISTIQUES DES SCÉNARIOS
 # ============================================================
 
-def build_scenario_statistics(rows):
+def build_statistics(pair_records):
 
     groups = {}
 
-    for row in rows:
+    for row in pair_records:
 
         signature = row["signature"]
 
         if signature not in groups:
+            groups[signature] = []
 
-            groups[signature] = {
+        groups[signature].append(row)
 
-                "total": 0,
+    results = []
 
-                "spikes": 0,
+    total_pairs = len(pair_records)
 
-                "no_spikes": 0,
+    total_spikes = sum(
+        1 for r in pair_records
+        if r["outcome"] == "SPIKE"
+    )
 
-                "spike_amplitudes": []
+    baseline_rate = safe_div(
+        total_spikes,
+        total_pairs
+    ) * 100
 
-            }
+    for signature, rows in groups.items():
 
-        group = groups[signature]
+        count = len(rows)
 
-        group["total"] += 1
+        spikes = [
+            r for r in rows
+            if r["outcome"] == "SPIKE"
+        ]
 
-        if row["result"] == "SPIKE":
+        no_spikes = [
+            r for r in rows
+            if r["outcome"] == "NO_SPIKE"
+        ]
 
-            group["spikes"] += 1
+        spike_rate = safe_div(
+            len(spikes),
+            count
+        ) * 100
 
-            group["spike_amplitudes"].append(
-                row["outcome_amplitude"]
-            )
+        results.append({
 
-        else:
+            "signature": signature,
 
-            group["no_spikes"] += 1
+            "total_occurrences": count,
 
-    output = []
+            "spikes": len(spikes),
 
-    for signature, group in groups.items():
+            "no_spikes": len(no_spikes),
 
-        total = group["total"]
+            "spike_rate_pct": round(spike_rate, 4),
 
-        spikes = group["spikes"]
-
-        output.append({
-
-            "scenario": signature,
-
-            "total_occurrences": total,
-
-            "spikes": spikes,
-
-            "no_spikes": group["no_spikes"],
-
-            "spike_frequency_pct": (
-                spikes / total * 100
-                if total else 0
+            "overall_baseline_pct": round(
+                baseline_rate, 4
             ),
 
-            "average_spike_amplitude": mean(
-                group["spike_amplitudes"]
+            "difference_vs_baseline_pct": round(
+                spike_rate - baseline_rate, 4
             ),
 
-            "median_spike_amplitude": median(
-                group["spike_amplitudes"]
-            )
+            "average_amplitude_minus_2": average([
+                r["amplitude_minus_2"] for r in rows
+            ]),
 
+            "average_amplitude_minus_1": average([
+                r["amplitude_minus_1"] for r in rows
+            ]),
+
+            "average_amplitude_change_pct": average([
+                r["amplitude_change_pct"] for r in rows
+            ]),
+
+            "average_volatility": average([
+                r["volatility_2_candles"] for r in rows
+            ]),
+
+            "average_acceleration": average([
+                r["acceleration_proxy"] for r in rows
+            ]),
+
+            "average_displacement": average([
+                r["displacement"] for r in rows
+            ]),
+
+            "average_overlap_pct": average([
+                r["overlap_pct"] for r in rows
+            ]),
+
+            "average_lower_wick_minus_1": average([
+                r["lower_wick_minus_1"] for r in rows
+            ]),
+
+            "average_upper_wick_minus_1": average([
+                r["upper_wick_minus_1"] for r in rows
+            ])
         })
 
-    output.sort(
-        key=lambda x: x["spike_frequency_pct"],
+    results.sort(
+        key=lambda x: (
+            x["spike_rate_pct"],
+            x["total_occurrences"]
+        ),
         reverse=True
     )
 
-    return output
+    return results, baseline_rate
 
 
 # ============================================================
-# 10. STATISTIQUES GENERALES
+# EXPORT CSV
 # ============================================================
 
-def build_general_statistics(rows):
+def write_csv(path, records):
 
-    spikes = [
+    if not records:
+        logging.warning("Aucune donnée pour %s", path.name)
+        return
 
-        row for row in rows
+    fieldnames = list(records[0].keys())
 
-        if row["result"] == "SPIKE"
+    with path.open(
+        "w",
+        newline="",
+        encoding="utf-8-sig"
+    ) as f:
 
-    ]
-
-    no_spikes = [
-
-        row for row in rows
-
-        if row["result"] == "NO_SPIKE"
-
-    ]
-
-    def average_for(group, key):
-
-        return mean([
-            row[key] for row in group
-        ])
-
-    metrics = [
-
-        "m2_amplitude",
-        "m1_amplitude",
-
-        "amplitude_change_pct",
-
-        "m2_body",
-        "m1_body",
-
-        "volatility",
-        "volatility_pct",
-
-        "acceleration",
-        "displacement",
-
-        "gap",
-
-        "overlap_pct",
-
-        "pressure_balance"
-
-    ]
-
-    output = []
-
-    for metric in metrics:
-
-        spike_average = average_for(
-            spikes,
-            metric
+        writer = csv.DictWriter(
+            f,
+            fieldnames=fieldnames,
+            extrasaction="ignore"
         )
 
-        normal_average = average_for(
-            no_spikes,
-            metric
-        )
+        writer.writeheader()
+        writer.writerows(records)
 
-        output.append({
-
-            "metric": metric,
-
-            "average_before_spike": spike_average,
-
-            "average_without_spike": normal_average,
-
-            "difference": (
-                spike_average -
-                normal_average
-            )
-
-        })
-
-    output.append({
-
-        "metric": "TOTAL_CANDIDATES",
-
-        "average_before_spike": len(spikes),
-
-        "average_without_spike": len(no_spikes),
-
-        "difference": len(rows)
-
-    })
-
-    return output
+    logging.info(
+        "CSV créé : %s (%s lignes)",
+        path.name,
+        len(records)
+    )
 
 
 # ============================================================
-# 11. TELEGRAM
+# TELEGRAM
 # ============================================================
 
 def send_telegram(message):
 
     if not TELEGRAM_TOKEN or not TELEGRAM_CHAT_ID:
 
-        print("Telegram non configuré.")
+        logging.warning(
+            "Telegram non configuré. "
+            "Vérifie TELEGRAM_BOT_TOKEN et TELEGRAM_CHAT_ID."
+        )
 
         return
 
     url = (
-        "https://api.telegram.org/"
-        f"bot{TELEGRAM_TOKEN}/sendMessage"
+        "https://api.telegram.org/bot"
+        + TELEGRAM_TOKEN
+        + "/sendMessage"
     )
 
-    data = urllib.parse.urlencode({
+    payload = urllib.parse.urlencode({
 
         "chat_id": TELEGRAM_CHAT_ID,
 
-        "text": message
+        "text": message,
 
-    }).encode()
+        "disable_web_page_preview": "true"
+
+    }).encode("utf-8")
 
     request = urllib.request.Request(
         url,
-        data=data
+        data=payload,
+        method="POST"
     )
 
-    try:
+    with urllib.request.urlopen(
+        request,
+        timeout=30
+    ) as response:
 
-        with urllib.request.urlopen(
-            request,
-            timeout=20
-        ) as response:
-
-            print(
-                "Telegram :",
-                response.status
-            )
-
-    except Exception as error:
-
-        print(
-            "Erreur Telegram :",
-            error
+        result = json.loads(
+            response.read().decode("utf-8")
         )
 
+    if not result.get("ok"):
+        raise RuntimeError(
+            "Erreur Telegram : " + str(result)
+        )
 
-# ============================================================
-# 12. RAPPORT TELEGRAM
-# ============================================================
-
-def create_report(rows):
-
-    total = len(rows)
-
-    spikes = sum(
-
-        1 for row in rows
-
-        if row["result"] == "SPIKE"
-
-    )
-
-    no_spikes = total - spikes
-
-    last = rows[-1]
-
-    message = (
-
-        "🔬 BOOM1000 - MICROSCOPIE M1\n\n"
-
-        f"📊 Bougies candidates : {total}\n"
-
-        f"🚀 Spikes détectés : {spikes}\n"
-
-        f"⚪ Sans spike : {no_spikes}\n\n"
-
-        "🔍 DERNIERE PAIRE ANALYSEE\n\n"
-
-        f"Signature : {last['signature']}\n"
-
-        f"Résultat : {last['result']}\n\n"
-
-        "BOUGIE -2\n"
-
-        f"Amplitude : {last['m2_amplitude']:.6f}\n"
-
-        f"Corps : {last['m2_body']:.6f}\n"
-
-        f"Mèche haute : {last['m2_upper_wick']:.6f}\n"
-
-        f"Mèche basse : {last['m2_lower_wick']:.6f}\n\n"
-
-        "BOUGIE -1\n"
-
-        f"Amplitude : {last['m1_amplitude']:.6f}\n"
-
-        f"Corps : {last['m1_body']:.6f}\n"
-
-        f"Mèche haute : {last['m1_upper_wick']:.6f}\n"
-
-        f"Mèche basse : {last['m1_lower_wick']:.6f}\n\n"
-
-        "⚙️ MECANIQUE\n"
-
-        f"Variation amplitude : "
-        f"{last['amplitude_change_pct']:.2f}%\n"
-
-        f"Compression : {last['compression']}\n"
-
-        f"Expansion : {last['expansion']}\n"
-
-        f"Volatilité : {last['volatility']:.6f}\n"
-
-        f"Accélération : {last['acceleration']:.6f}\n"
-
-        f"Déplacement : {last['displacement']:.6f}\n"
-
-        f"Saut : {last['gap']:.6f}\n"
-
-        f"Chevauchement : {last['overlap_pct']:.2f}%\n\n"
-
-        "📁 4 fichiers CSV créés."
-
-    )
-
-    return message
+    logging.info("Message Telegram envoyé.")
 
 
 # ============================================================
-# 13. EXECUTION PRINCIPALE
+# RAPPORT TELEGRAM
+# ============================================================
+
+def build_report(
+    candles,
+    candle_records,
+    spike_records,
+    pair_records,
+    statistics_records,
+    baseline_rate
+):
+
+    total = len(pair_records)
+
+    no_spike = total - len(spike_records)
+
+    last_pair = pair_records[-1] if pair_records else None
+
+    lines = [
+
+        "🔬 BOOM1000 - MICROSCOPIE M1",
+
+        "",
+
+        f"📊 Bougies analysées : {len(candles)}",
+
+        f"🔍 Paires analysées : {total}",
+
+        f"🚀 Spikes détectés : {len(spike_records)}",
+
+        f"⚪ Sans spike : {no_spike}",
+
+        f"📈 Taux global : {baseline_rate:.2f}%",
+
+        "",
+
+        "🔍 DERNIÈRE PAIRE ANALYSÉE"
+    ]
+
+    if last_pair:
+
+        lines += [
+
+            "",
+
+            f"Signature : {last_pair['signature']}",
+
+            f"Résultat : {last_pair['outcome']}",
+
+            "",
+
+            "BOUGIE -2",
+
+            f"Direction : {last_pair['direction_minus_2']}",
+
+            f"Amplitude : {last_pair['amplitude_minus_2']:.6f}",
+
+            f"Corps : {last_pair['body_minus_2']:.6f}",
+
+            f"Mèche haute : {last_pair['upper_wick_minus_2']:.6f}",
+
+            f"Mèche basse : {last_pair['lower_wick_minus_2']:.6f}",
+
+            "",
+
+            "BOUGIE -1",
+
+            f"Direction : {last_pair['direction_minus_1']}",
+
+            f"Amplitude : {last_pair['amplitude_minus_1']:.6f}",
+
+            f"Corps : {last_pair['body_minus_1']:.6f}",
+
+            f"Mèche haute : {last_pair['upper_wick_minus_1']:.6f}",
+
+            f"Mèche basse : {last_pair['lower_wick_minus_1']:.6f}",
+
+            "",
+
+            "⚙️ MÉCANIQUE",
+
+            f"Variation amplitude : {last_pair['amplitude_change_pct']:.2f}%",
+
+            f"Compression : {last_pair['compression']}",
+
+            f"Expansion : {last_pair['expansion']}",
+
+            f"Volatilité : {last_pair['volatility_2_candles']:.6f}",
+
+            f"Accélération : {last_pair['acceleration_proxy']:.6f}",
+
+            f"Déplacement : {last_pair['displacement']:.6f}",
+
+            f"Saut : {last_pair['jump']:.6f}",
+
+            f"Chevauchement : {last_pair['overlap_pct']:.2f}%",
+
+            f"Pression haussière : {last_pair['bullish_pressure']:.6f}",
+
+            f"Pression baissière : {last_pair['bearish_pressure']:.6f}"
+        ]
+
+    lines += [
+
+        "",
+
+        "📁 3 fichiers CSV créés.",
+
+        "⚠️ Analyse statistique, pas une prédiction garantie."
+    ]
+
+    return "\n".join(lines)
+
+
+# ============================================================
+# MAIN
 # ============================================================
 
 def main():
 
-    print("=" * 55)
+    logging.info("Démarrage BOOM1000 M1.")
 
-    print("BOOM1000 - MICROSCOPIE DES 2 BOUGIES")
+    ws = None
 
-    print("=" * 55)
+    try:
 
-    # Récupération des données
-    candles = get_candles()
+        ws = connect_deriv()
 
-    # Analyse mécanique
-    microscopic, comparisons = build_analysis(
-        candles
+        candles = request_candles(ws)
+
+    finally:
+
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    if len(candles) <= BASELINE_CANDLES + 2:
+
+        raise RuntimeError(
+            "Pas assez de bougies pour effectuer l'analyse."
+        )
+
+    (
+        candle_records,
+        spike_records,
+        pair_records
+    ) = analyze_all(candles)
+
+    if not pair_records:
+        raise RuntimeError("Aucune paire analysable.")
+
+    statistics_records, baseline_rate = build_statistics(
+        pair_records
     )
 
-    # Statistiques
-    scenarios = build_scenario_statistics(
-        microscopic
-    )
-
-    general_stats = build_general_statistics(
-        microscopic
-    )
-
-    # Export CSV
+    # Fichiers avec les noms attendus par GitHub Actions.
     write_csv(
-        CSV_MICRO,
-        microscopic
+        CANDLES_FILE,
+        candle_records
     )
 
     write_csv(
-        CSV_COMPARE,
-        comparisons
+        SPIKES_FILE,
+        spike_records
     )
 
     write_csv(
-        CSV_SCENARIOS,
-        scenarios
+        STATISTICS_FILE,
+        statistics_records
     )
 
-    write_csv(
-        CSV_STATS,
-        general_stats
+    report = build_report(
+        candles,
+        candle_records,
+        spike_records,
+        pair_records,
+        statistics_records,
+        baseline_rate
     )
 
-    # Telegram
-    report = create_report(
-        microscopic
-    )
+    print("\n" + report + "\n")
 
     send_telegram(report)
 
-    # Affichage des meilleurs scénarios
-    print("\nTOP 10 SCENARIOS")
+    logging.info("Analyse terminée avec succès.")
 
-    for scenario in scenarios[:10]:
-
-        print(
-
-            scenario["scenario"],
-
-            "| Occurrences :",
-
-            scenario["total_occurrences"],
-
-            "| Spikes :",
-
-            scenario["spikes"],
-
-            "| Fréquence :",
-
-            round(
-                scenario["spike_frequency_pct"],
-                2
-            ),
-
-            "%"
-
-        )
-
-    print("\nAnalyse terminée.")
-
-
-# ============================================================
-# 14. DEMARRAGE
-# ============================================================
 
 if __name__ == "__main__":
 
     try:
-
         main()
 
-    except Exception as error:
+    except Exception as exc:
 
-        print(
-            "ERREUR :",
-            str(error)
-        )
+        logging.exception("Erreur d'exécution.")
 
-        send_telegram(
-
-            "⚠️ BOOM1000 - ERREUR\n\n"
-            + str(error)
-
-        )
+        try:
+            send_telegram(
+                "🚨 ERREUR BOOM1000 M1\n"
+                + type(exc).__name__
+                + " : "
+                + str(exc)
+            )
+        except Exception:
+            pass
 
         raise
