@@ -1,0 +1,32 @@
+BOOM1000 - ANALYSE RSI AVANT SPIKE
+=============================================
+Date : 2026-12-22 17:23:08.273259+00:00
+Nombre de configurations : 2430
+Nombre de paires : 19993
+Nombre de spikes : 1039
+Taux global : 5.1968%
+
+TOP 20 CONFIGURATIONS
+---------------------------------------------
+RSI(1) BOTH >= 10 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 11 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 12 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 13 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 14 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 15 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 16 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 17 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 18 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 19 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 20 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 21 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 22 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 23 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 24 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 25 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 26 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 27 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 28 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+RSI(1) BOTH >= 29 | N=80 | Spikes=8 | Historique=10.0% | Train=9.2593% | Validation=11.5385% | N validation=26
+
+IMPORTANT : les résultats sont statistiques, pas des garanties de prédiction.
