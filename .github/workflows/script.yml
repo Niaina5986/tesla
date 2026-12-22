@@ -1,4 +1,4 @@
-name: BOOM1000 Microanalyse M1
+name: BOOM1000 Cumulative Data Collector
 
 on:
   workflow_dispatch:
@@ -7,18 +7,25 @@ on:
     - cron: "*/5 * * * *"
 
 permissions:
-  contents: read
+  contents: write
+
+concurrency:
+  group: boom1000-data-collector
+  cancel-in-progress: false
 
 jobs:
-  analysis:
+  collect:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+
+    timeout-minutes: 15
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - name: Install Python
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -28,21 +35,61 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install websocket-client
 
-      - name: Run analysis
+      - name: Collect BOOM1000 data
         env:
+          DERIV_SYMBOL: BOOM1000
+
+          INITIAL_CANDLE_BACKFILL: 20000
+          INITIAL_TICK_BACKFILL: 50000
+
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DERIV_SYMBOL: BOOM1000
-        run: python script.py
 
-      - name: Upload CSV files
+        run: |
+          python script.py
+
+      - name: Verify collected files
+        run: |
+          echo "=== CANDLES ==="
+          ls -lh data/boom1000_candles.csv
+
+          echo "=== SPIKES ==="
+          ls -lh data/boom1000_spikes.csv
+
+          echo "=== PAIRS ==="
+          ls -lh data/boom1000_pairs.csv
+
+          echo "=== STATISTICS ==="
+          ls -lh data/boom1000_statistics.csv
+
+          echo "=== TICKS ==="
+          ls -lh data/ticks/
+
+      - name: Save history permanently in GitHub
+        if: success()
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add -f data/
+
+          if git diff --cached --quiet; then
+            echo "No new data to save."
+          else
+            git commit -m "Update BOOM1000 historical dataset"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi
+
+      - name: Upload dataset artifact
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: boom1000-analysis
+          name: boom1000-complete-dataset
           path: |
-            boom1000_candles.csv
-            boom1000_spikes.csv
-            boom1000_statistics.csv
+            data/boom1000_candles.csv
+            data/boom1000_spikes.csv
+            data/boom1000_pairs.csv
+            data/boom1000_statistics.csv
+            data/ticks/*.csv
           if-no-files-found: warn
           retention-days: 30
