@@ -3,16 +3,16 @@ import websocket
 
 URL = "wss://api.derivws.com/trading/v1/options/ws/public"
 
+
 def main():
-    print("1. Connexion à Deriv...")
+    print("Connexion Deriv...")
 
     ws = websocket.create_connection(URL, timeout=30)
 
     print("CONNEXION REUSSIE !")
 
-    # Recherche des symboles
     ws.send(json.dumps({
-        "active_symbols": "brief",
+        "active_symbols": "full",
         "req_id": 1
     }))
 
@@ -27,24 +27,44 @@ def main():
 
     symbols = response.get("active_symbols", [])
 
-    boom = [
-        s for s in symbols
-        if "BOOM1000" in (
-            str(s.get("symbol", "")) +
-            str(s.get("display_name", ""))
-        ).upper().replace(" ", "")
-    ]
+    print("Nombre de symboles :", len(symbols))
+
+    print("\nRECHERCHE BOOM :")
+
+    for item in symbols:
+        name = str(
+            item.get("underlying_symbol_name", "")
+        )
+        symbol = str(
+            item.get("underlying_symbol", "")
+        )
+
+        if "BOOM" in (name + symbol).upper():
+            print(name, "|", symbol)
+
+    boom = next(
+        (
+            item for item in symbols
+            if "BOOM1000" in (
+                str(item.get("underlying_symbol", "")) +
+                str(item.get("underlying_symbol_name", ""))
+            ).upper().replace(" ", "")
+        ),
+        None
+    )
 
     if not boom:
-        print("BOOM1000 INTROUVABLE")
+        print("\nBOOM1000 INTROUVABLE")
+        print("Champs disponibles :", list(symbols[0].keys()) if symbols else [])
         ws.close()
         return
 
-    symbol = boom[0]["symbol"]
+    symbol = boom["underlying_symbol"]
 
-    print("SYMBOL TROUVE :", symbol)
+    print("\nBOOM1000 TROUVE :", symbol)
 
-    # Récupération des 10 dernières bougies M1
+    print("\nTEST HISTORIQUE M1...")
+
     ws.send(json.dumps({
         "ticks_history": symbol,
         "end": "latest",
@@ -70,7 +90,7 @@ def main():
     for candle in candles:
         print(candle)
 
-    print("\nTEST TERMINE AVEC SUCCES !")
+    print("\nTEST TERMINE !")
 
     ws.close()
 
