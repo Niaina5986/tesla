@@ -1,111 +1,152 @@
-#!/usr/bin/env python3
-# ============================================================
-# BOOM1000 - ANALYSE RSI AVANT SPIKE
-# M1 - EXACTEMENT 2 BOUGIES AVANT LE SPIKE
-# RSI 1, 2, 3, 4, 5
-# TEST AUTOMATIQUE DES SEUILS 10 A 90
-# ============================================================
-
 import os
 import json
-import logging
-from pathlib import Path
-from datetime import datetime, timezone
-from urllib.request import Request, urlopen
-from urllib.parse import urlencode
-
+import itertools
+import requests
 import numpy as np
 import pandas as pd
 
+from datetime import datetime, timezone
 
-# ============================================================
+# =====================================================
 # CONFIGURATION
-# ============================================================
+# =====================================================
 
-BASE = Path(__file__).resolve().parent
+INPUT_FILE = "data/boom1000_candles.csv"
+OUTPUT_DIR = "data/analyse_combinee"
 
-DATA = BASE / "data"
-
-CANDLE_FILE = DATA / "boom1000_candles.csv"
-
-OUT = DATA / "analyse_rsi"
-
-PERIODS = [1, 2, 3, 4, 5]
-
-THRESHOLDS = range(10, 91)
+RSI_PERIODS = [1, 2, 3, 4, 5]
+RSI_THRESHOLDS = range(10, 91)
 
 SPIKE_MULTIPLIER = 3.0
 SPIKE_WINDOW = 30
 MIN_BASELINE = 10
 
-MIN_OCCURRENCES = 20
+MIN_VALIDATION_N = 100
+MIN_TOTAL_N = 200
 
 TRAIN_RATIO = 0.70
 
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-OUT.mkdir(parents=True, exist_ok=True)
+# =====================================================
+# TELEGRAM
+# =====================================================
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)s | %(message)s"
-)
+BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 
-# ============================================================
+def telegram(message):
+
+    if not BOT_TOKEN or not CHAT_ID:
+        return
+
+    try:
+        requests.post(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage",
+            json={
+                "chat_id": CHAT_ID,
+                "text": message[:4000]
+            },
+            timeout=20
+        )
+
+    except Exception as e:
+        print("Telegram error:", e)
+
+
+# =====================================================
 # CHARGEMENT
-# ============================================================
+# =====================================================
 
 def load_data():
 
-    if not CANDLE_FILE.exists():
-        raise FileNotFoundError(
-            f"Fichier introuvable : {CANDLE_FILE}"
-        )
+    if not os.path.exists(INPUT_FILE):
+        raise FileNotFoundError(INPUT_FILE)
 
-    raw = pd.read_csv(CANDLE_FILE)
+    df = pd.read_csv(INPUT_FILE)
 
-    required = ["epoch", "open", "high", "low", "close"]
+    df.columns = [
+        str(c).strip().lower()
+        for c in df.columns
+    ]
+
+    aliases = {
+        "open": ["open", "o"],
+        "high": ["high", "h"],
+        "low": ["low", "l"],
+        "close": ["close", "c"],
+        "time": ["time", "timestamp", "epoch", "date"]
+    }
+
+    rename = {}
+
+    for target, possibilities in aliases.items():
+
+        for col in possibilities:
+
+            if col in df.columns:
+                rename[col] = target
+                break
+
+    df = df.rename(columns=rename)
+
+    required = ["open", "high", "low", "close"]
 
     for col in required:
-        if col not in raw.columns:
-            raise ValueError(
-                f"Colonne manquante : {col}"
-            )
 
-    df = raw[required].copy()
+        if col not in df.columns:
+            raise ValueError(
+                f"Colonne manquante: {col}"
+            )
 
     for col in required:
         df[col] = pd.to_numeric(
-            df[col], errors="coerce"
+            df[col],
+            errors="coerce"
         )
 
-    df = df.dropna()
+    df = df.dropna(
+        subset=required
+    ).reset_index(drop=True)
 
-    df["epoch"] = df["epoch"].astype("int64")
+    if "time" in df.columns:
 
-    df = (
-        df.sort_values("epoch")
-        .drop_duplicates("epoch", keep="last")
-        .reset_index(drop=True)
-    )
+        if pd.api.types.is_numeric_dtype(df["time"]):
 
-    df = df[
-        (df["high"] >= df["low"]) &
-        (df["high"] >= df[["open", "close"]].max(axis=1)) &
-        (df["low"] <= df[["open", "close"]].min(axis=1))
-    ].reset_index(drop=True)
+            median_time = df["time"].median()
 
-    if len(df) < 100:
-        raise ValueError("Historique insuffisant.")
+            unit = "ms" if median_time > 1e11 else "s"
+
+            df["time"] = pd.to_datetime(
+                df["time"],
+                unit=unit,
+                utc=True,
+                errors="coerce"
+            )
+
+        else:
+
+            df["time"] = pd.to_datetime(
+                df["time"],
+                utc=True,
+                errors="coerce"
+            )
+
+    else:
+
+        df["time"] = np.arange(len(df))
+
+    df = df.sort_values(
+        "time"
+    ).reset_index(drop=True)
 
     return df
 
 
-# ============================================================
-# CALCUL RSI - WILDER
-# ============================================================
+# =====================================================
+# RSI WILDER
+# =====================================================
 
 def calculate_rsi(close, period):
 
@@ -130,9 +171,8 @@ def calculate_rsi(close, period):
 
     rsi = 100 - (100 / (1 + rs))
 
-    # Cas particuliers
     rsi = rsi.mask(
-        (avg_gain > 0) & (avg_loss == 0),
+        (avg_loss == 0) & (avg_gain > 0),
         100
     )
 
@@ -149,468 +189,793 @@ def calculate_rsi(close, period):
     return rsi
 
 
-# ============================================================
-# DETECTION DES SPIKES
-# ============================================================
+# =====================================================
+# SPIKE DETECTION
+# =====================================================
 
 def detect_spikes(df):
 
-    x = df.copy()
+    candle_range = (
+        df["high"] - df["low"]
+    )
 
-    x["range"] = x["high"] - x["low"]
+    previous_median = candle_range.shift(1).rolling(
+        SPIKE_WINDOW,
+        min_periods=MIN_BASELINE
+    ).median()
 
-    x["median_previous_range"] = (
-        x["range"]
-        .shift(1)
-        .rolling(
-            SPIKE_WINDOW,
-            min_periods=MIN_BASELINE
+    spike = (
+        candle_range >=
+        previous_median * SPIKE_MULTIPLIER
+    )
+
+    return spike.fillna(False)
+
+
+# =====================================================
+# MICROSCOPIC FEATURES
+# =====================================================
+
+def candle_features(row, prefix):
+
+    o = row["open"]
+    h = row["high"]
+    l = row["low"]
+    c = row["close"]
+
+    total_range = max(h - l, 0)
+
+    body = abs(c - o)
+
+    upper_wick = h - max(o, c)
+    lower_wick = min(o, c) - l
+
+    if total_range > 0:
+
+        body_ratio = body / total_range
+
+        upper_ratio = upper_wick / total_range
+
+        lower_ratio = lower_wick / total_range
+
+        close_position = (
+            (c - l) / total_range
         )
-        .median()
+
+    else:
+
+        body_ratio = 0
+        upper_ratio = 0
+        lower_ratio = 0
+        close_position = 0.5
+
+    return {
+
+        f"{prefix}_range": total_range,
+
+        f"{prefix}_body": body,
+
+        f"{prefix}_upper_wick": upper_wick,
+
+        f"{prefix}_lower_wick": lower_wick,
+
+        f"{prefix}_body_ratio": body_ratio,
+
+        f"{prefix}_upper_ratio": upper_ratio,
+
+        f"{prefix}_lower_ratio": lower_ratio,
+
+        f"{prefix}_close_position": close_position,
+
+        f"{prefix}_bullish": int(c > o),
+
+        f"{prefix}_bearish": int(c < o),
+
+        f"{prefix}_doji": int(
+            body_ratio <= 0.10
+        ),
+
+        f"{prefix}_body_wick_ratio": (
+            body / (upper_wick + lower_wick + 1e-12)
+        )
+    }
+
+
+# =====================================================
+# FEATURES DE VOLATILITE
+# =====================================================
+
+def volatility_features(df, index):
+
+    results = {}
+
+    # Exclusivement les deux bougies précédentes
+
+    candle2 = df.iloc[index - 2]
+    candle1 = df.iloc[index - 1]
+
+    range2 = candle2["high"] - candle2["low"]
+    range1 = candle1["high"] - candle1["low"]
+
+    results["range_difference"] = range1 - range2
+
+    results["range_ratio"] = (
+        range1 / (range2 + 1e-12)
     )
 
-    x["spike_ratio"] = (
-        x["range"] /
-        x["median_previous_range"].replace(0, np.nan)
+    results["range_sum"] = range1 + range2
+
+    results["body_difference"] = (
+        abs(candle1["close"] - candle1["open"])
+        -
+        abs(candle2["close"] - candle2["open"])
     )
 
-    x["is_spike"] = (
-        (x["close"] > x["open"]) &
-        (x["spike_ratio"] >= SPIKE_MULTIPLIER) &
-        x["median_previous_range"].notna()
+    results["same_direction"] = int(
+        (candle1["close"] > candle1["open"])
+        ==
+        (candle2["close"] > candle2["open"])
     )
 
-    return x
+    results["two_bullish"] = int(
+        candle1["close"] > candle1["open"]
+        and candle2["close"] > candle2["open"]
+    )
+
+    results["two_bearish"] = int(
+        candle1["close"] < candle1["open"]
+        and candle2["close"] < candle2["open"]
+    )
+
+    results["price_change"] = (
+        candle1["close"] - candle2["open"]
+    )
+
+    return results
 
 
-# ============================================================
-# PREPARATION DES 2 BOUGIES
-# ============================================================
+# =====================================================
+# CONSTRUCTION DATASET
+# =====================================================
 
-def prepare_pairs(df):
+def build_dataset(df):
+
+    df["spike"] = detect_spikes(df)
+
+    for period in RSI_PERIODS:
+
+        df[f"rsi_{period}"] = calculate_rsi(
+            df["close"],
+            period
+        )
 
     records = []
 
     for i in range(2, len(df)):
 
-        candle_2 = df.iloc[i - 2]
-        candle_1 = df.iloc[i - 1]
-        outcome = df.iloc[i]
+        c2 = df.iloc[i - 2]
+        c1 = df.iloc[i - 1]
+        target = df.iloc[i]
+
+        if pd.isna(c2["rsi_1"]) or pd.isna(c1["rsi_1"]):
+            continue
 
         record = {
-            "epoch": int(outcome["epoch"]),
-            "time_utc": datetime.fromtimestamp(
-                int(outcome["epoch"]),
-                timezone.utc
-            ).strftime("%Y-%m-%d %H:%M:%S"),
 
-            "target_spike": int(outcome["is_spike"]),
+            "time": target["time"],
 
-            "candle_2_epoch": int(candle_2["epoch"]),
-            "candle_1_epoch": int(candle_1["epoch"]),
+            "spike": int(target["spike"]),
+
         }
 
-        for period in PERIODS:
+        record.update(
+            candle_features(c2, "c2")
+        )
 
-            record[f"rsi{period}_candle2"] = (
-                candle_2[f"rsi{period}"]
-            )
+        record.update(
+            candle_features(c1, "c1")
+        )
 
-            record[f"rsi{period}_candle1"] = (
-                candle_1[f"rsi{period}"]
+        record.update(
+            volatility_features(df, i)
+        )
+
+        for period in RSI_PERIODS:
+
+            record[f"rsi_{period}_c2"] = c2[
+                f"rsi_{period}"
+            ]
+
+            record[f"rsi_{period}_c1"] = c1[
+                f"rsi_{period}"
+            ]
+
+            record[f"rsi_{period}_difference"] = (
+                c1[f"rsi_{period}"]
+                -
+                c2[f"rsi_{period}"]
             )
 
         records.append(record)
 
-    return pd.DataFrame(records)
+    result = pd.DataFrame(records)
 
-
-# ============================================================
-# STATISTIQUES
-# ============================================================
-
-def calculate_stats(frame):
-
-    n = len(frame)
-
-    if n == 0:
-        return {
-            "N": 0,
-            "spikes": 0,
-            "rate": 0.0
-        }
-
-    spikes = int(frame["target_spike"].sum())
-
-    return {
-        "N": n,
-        "spikes": spikes,
-        "rate": round(spikes / n * 100, 4)
-    }
-
-
-# ============================================================
-# TEST DES COMBINAISONS
-# ============================================================
-
-def run_tests(pairs):
-
-    results = []
-
-    total = len(pairs)
-
-    split = int(total * TRAIN_RATIO)
-
-    train = pairs.iloc[:split]
-    test = pairs.iloc[split:]
-
-    global_stats = calculate_stats(pairs)
-
-    train_global = calculate_stats(train)
-    test_global = calculate_stats(test)
-
-    for period in PERIODS:
-
-        for threshold in THRESHOLDS:
-
-            for operator in ["<=", ">="]:
-
-                for mode in [
-                    "CANDLE_2",
-                    "CANDLE_1",
-                    "BOTH"
-                ]:
-
-                    col2 = f"rsi{period}_candle2"
-                    col1 = f"rsi{period}_candle1"
-
-                    if operator == "<=":
-
-                        condition2 = pairs[col2] <= threshold
-                        condition1 = pairs[col1] <= threshold
-
-                    else:
-
-                        condition2 = pairs[col2] >= threshold
-                        condition1 = pairs[col1] >= threshold
-
-                    if mode == "CANDLE_2":
-                        mask = condition2
-
-                    elif mode == "CANDLE_1":
-                        mask = condition1
-
-                    else:
-                        mask = condition2 & condition1
-
-                    selected = pairs[mask].copy()
-
-                    selected_train = train[
-                        mask.reindex(
-                            train.index,
-                            fill_value=False
-                        )
-                    ]
-
-                    selected_test = test[
-                        mask.reindex(
-                            test.index,
-                            fill_value=False
-                        )
-                    ]
-
-                    historical = calculate_stats(selected)
-                    training = calculate_stats(selected_train)
-                    validation = calculate_stats(selected_test)
-
-                    if historical["N"] < MIN_OCCURRENCES:
-                        continue
-
-                    lift = (
-                        historical["rate"] /
-                        global_stats["rate"]
-                        if global_stats["rate"] > 0
-                        else 0
-                    )
-
-                    results.append({
-
-                        "rsi_period": period,
-
-                        "threshold": threshold,
-
-                        "operator": operator,
-
-                        "mode": mode,
-
-                        "N_total": historical["N"],
-
-                        "spikes_total": historical["spikes"],
-
-                        "rate_total": historical["rate"],
-
-                        "lift_global": round(lift, 3),
-
-                        "N_train": training["N"],
-
-                        "spikes_train": training["spikes"],
-
-                        "rate_train": training["rate"],
-
-                        "N_validation": validation["N"],
-
-                        "spikes_validation": validation["spikes"],
-
-                        "rate_validation": validation["rate"],
-
-                        "global_rate": global_stats["rate"],
-
-                        "global_train": train_global["rate"],
-
-                        "global_validation": test_global["rate"]
-
-                    })
-
-    result = pd.DataFrame(results)
-
-    if not result.empty:
-
-        result = result.sort_values(
-            [
-                "rate_validation",
-                "N_validation",
-                "rate_train"
-            ],
-            ascending=[False, False, False]
-        )
+    result = result.replace(
+        [np.inf, -np.inf],
+        np.nan
+    ).dropna().reset_index(drop=True)
 
     return result
 
 
-# ============================================================
-# TELEGRAM
-# ============================================================
+# =====================================================
+# CONDITIONS RSI
+# =====================================================
 
-def telegram(message):
+def generate_rsi_conditions():
 
-    if not TOKEN or not CHAT_ID:
-        return
+    conditions = []
 
-    try:
+    for period in RSI_PERIODS:
 
-        url = (
-            f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+        for candle in ["c2", "c1"]:
+
+            column = f"rsi_{period}_{candle}"
+
+            for threshold in RSI_THRESHOLDS:
+
+                conditions.append({
+
+                    "name": (
+                        f"RSI({period}) {candle} <= {threshold}"
+                    ),
+
+                    "column": column,
+
+                    "operator": "<=",
+
+                    "threshold": threshold
+
+                })
+
+                conditions.append({
+
+                    "name": (
+                        f"RSI({period}) {candle} >= {threshold}"
+                    ),
+
+                    "column": column,
+
+                    "operator": ">=",
+
+                    "threshold": threshold
+
+                })
+
+    return conditions
+
+
+# =====================================================
+# CONDITIONS MICROSCOPIQUES
+# =====================================================
+
+def generate_micro_conditions():
+
+    conditions = []
+
+    definitions = {
+
+        "c1_body_ratio": [
+            0.10, 0.20, 0.30, 0.40,
+            0.50, 0.60, 0.70, 0.80
+        ],
+
+        "c2_body_ratio": [
+            0.10, 0.20, 0.30, 0.40,
+            0.50, 0.60, 0.70, 0.80
+        ],
+
+        "c1_upper_ratio": [
+            0.10, 0.20, 0.30, 0.40, 0.50
+        ],
+
+        "c1_lower_ratio": [
+            0.10, 0.20, 0.30, 0.40, 0.50
+        ],
+
+        "c2_upper_ratio": [
+            0.10, 0.20, 0.30, 0.40, 0.50
+        ],
+
+        "c2_lower_ratio": [
+            0.10, 0.20, 0.30, 0.40, 0.50
+        ],
+
+        "c1_close_position": [
+            0.10, 0.20, 0.30, 0.40,
+            0.50, 0.60, 0.70, 0.80, 0.90
+        ],
+
+        "c2_close_position": [
+            0.10, 0.20, 0.30, 0.40,
+            0.50, 0.60, 0.70, 0.80, 0.90
+        ]
+    }
+
+    for column, thresholds in definitions.items():
+
+        for threshold in thresholds:
+
+            conditions.append({
+
+                "name": f"{column} <= {threshold}",
+
+                "column": column,
+
+                "operator": "<=",
+
+                "threshold": threshold
+
+            })
+
+            conditions.append({
+
+                "name": f"{column} >= {threshold}",
+
+                "column": column,
+
+                "operator": ">=",
+
+                "threshold": threshold
+
+            })
+
+    return conditions
+
+
+# =====================================================
+# EVALUATION
+# =====================================================
+
+def evaluate_condition(df, conditions):
+
+    mask = pd.Series(
+        True,
+        index=df.index
+    )
+
+    for condition in conditions:
+
+        column = condition["column"]
+
+        threshold = condition["threshold"]
+
+        if condition["operator"] == "<=":
+
+            mask &= df[column] <= threshold
+
+        else:
+
+            mask &= df[column] >= threshold
+
+    selected = df.loc[mask]
+
+    n = len(selected)
+
+    spikes = int(selected["spike"].sum())
+
+    rate = (
+        spikes / n * 100
+        if n else 0
+    )
+
+    return mask, n, spikes, rate
+
+
+def wilson_lower(successes, total, z=1.96):
+
+    if total == 0:
+        return 0
+
+    p = successes / total
+
+    denominator = 1 + z * z / total
+
+    center = p + z * z / (2 * total)
+
+    margin = z * np.sqrt(
+        p * (1 - p) / total
+        +
+        z * z / (4 * total * total)
+    )
+
+    return max(
+        0,
+        (center - margin) / denominator
+    ) * 100
+
+
+# =====================================================
+# ANALYSE COMBINEE
+# =====================================================
+
+def run_analysis(df):
+
+    split = int(
+        len(df) * TRAIN_RATIO
+    )
+
+    train = df.iloc[:split]
+
+    validation = df.iloc[split:]
+
+    conditions = (
+        generate_rsi_conditions()
+        +
+        generate_micro_conditions()
+    )
+
+    results = []
+
+    seen = set()
+
+    # 1. RSI seul
+
+    for condition in generate_rsi_conditions():
+
+        mask, n, spikes, rate = evaluate_condition(
+            df,
+            [condition]
         )
 
-        data = urlencode({
+        if n < MIN_TOTAL_N:
+            continue
 
-            "chat_id": CHAT_ID,
+        train_selected = train.loc[
+            mask.iloc[:len(train)].values
+        ]
 
-            "text": message,
+        validation_selected = validation.loc[
+            mask.iloc[len(train):].values
+        ]
 
-            "disable_web_page_preview": "true"
+        vn = len(validation_selected)
 
-        }).encode()
-
-        request = Request(url, data=data)
-
-        with urlopen(request, timeout=20) as response:
-            response.read()
-
-    except Exception as exc:
-
-        logging.warning(
-            "Telegram erreur : %s",
-            exc
+        vs = int(
+            validation_selected["spike"].sum()
         )
 
+        if vn < MIN_VALIDATION_N:
+            continue
 
-# ============================================================
-# RAPPORT
-# ============================================================
-
-def create_report(results, pairs):
-
-    global_stats = calculate_stats(pairs)
-
-    lines = []
-
-    lines.append("BOOM1000 - ANALYSE RSI AVANT SPIKE")
-    lines.append("=" * 45)
-
-    lines.append(
-        f"Date : {datetime.now(timezone.utc)}"
-    )
-
-    lines.append(
-        f"Nombre de configurations : {len(results)}"
-    )
-
-    lines.append(
-        f"Nombre de paires : {len(pairs)}"
-    )
-
-    lines.append(
-        f"Nombre de spikes : {global_stats['spikes']}"
-    )
-
-    lines.append(
-        f"Taux global : {global_stats['rate']}%"
-    )
-
-    lines.append("")
-
-    lines.append("TOP 20 CONFIGURATIONS")
-
-    lines.append("-" * 45)
-
-    if results.empty:
-
-        lines.append(
-            "Aucune configuration avec suffisamment de répétitions."
+        train_rate = (
+            train_selected["spike"].mean() * 100
+            if len(train_selected) else 0
         )
 
-    else:
-
-        for _, row in results.head(20).iterrows():
-
-            lines.append(
-
-                f"RSI({int(row['rsi_period'])}) "
-                f"{row['mode']} "
-                f"{row['operator']} {int(row['threshold'])} | "
-
-                f"N={int(row['N_total'])} | "
-
-                f"Spikes={int(row['spikes_total'])} | "
-
-                f"Historique={row['rate_total']}% | "
-
-                f"Train={row['rate_train']}% | "
-
-                f"Validation={row['rate_validation']}% | "
-
-                f"N validation={int(row['N_validation'])}"
-
-            )
-
-    lines.append("")
-    lines.append(
-        "IMPORTANT : les résultats sont statistiques, "
-        "pas des garanties de prédiction."
-    )
-
-    return "\n".join(lines)
-
-
-# ============================================================
-# EXECUTION
-# ============================================================
-
-def main():
-
-    logging.info("Chargement BOOM1000 M1...")
-
-    df = load_data()
-
-    logging.info("Calcul des RSI 1 à 5...")
-
-    for period in PERIODS:
-
-        df[f"rsi{period}"] = calculate_rsi(
-            df["close"],
-            period
+        validation_rate = (
+            vs / vn * 100
         )
 
-    logging.info("Détection des spikes...")
+        signature = (
+            tuple(mask.values)
+        )
 
-    df = detect_spikes(df)
+        if signature in seen:
+            continue
 
-    logging.info("Construction des paires de 2 bougies...")
+        seen.add(signature)
 
-    pairs = prepare_pairs(df)
+        results.append({
 
-    # Exclure les lignes sans RSI disponible.
-    rsi_columns = [
-        f"rsi{p}_candle{c}"
-        for p in PERIODS
-        for c in [1, 2]
-    ]
+            "configuration": condition["name"],
 
-    pairs = pairs.dropna(
-        subset=rsi_columns
-    ).reset_index(drop=True)
+            "type": "RSI",
 
-    logging.info(
-        "Paires disponibles : %s",
-        len(pairs)
+            "N": n,
+
+            "spikes": spikes,
+
+            "historique": rate,
+
+            "train": train_rate,
+
+            "validation": validation_rate,
+
+            "N_validation": vn,
+
+            "spikes_validation": vs,
+
+            "wilson_validation": wilson_lower(vs, vn)
+
+        })
+
+    # 2. Combinaisons RSI + microstructure
+
+    rsi_conditions = generate_rsi_conditions()
+
+    micro_conditions = generate_micro_conditions()
+
+    for rsi_condition, micro_condition in itertools.product(
+        rsi_conditions,
+        micro_conditions
+    ):
+
+        combined = [
+            rsi_condition,
+            micro_condition
+        ]
+
+        mask, n, spikes, rate = evaluate_condition(
+            df,
+            combined
+        )
+
+        if n < MIN_TOTAL_N:
+            continue
+
+        train_mask = mask.iloc[:len(train)].values
+
+        validation_mask = mask.iloc[len(train):].values
+
+        train_selected = train.loc[train_mask]
+
+        validation_selected = validation.loc[
+            validation_mask
+        ]
+
+        vn = len(validation_selected)
+
+        vs = int(
+            validation_selected["spike"].sum()
+        )
+
+        if vn < MIN_VALIDATION_N:
+            continue
+
+        train_rate = (
+            train_selected["spike"].mean() * 100
+            if len(train_selected) else 0
+        )
+
+        validation_rate = (
+            vs / vn * 100
+        )
+
+        signature = tuple(mask.values)
+
+        if signature in seen:
+            continue
+
+        seen.add(signature)
+
+        results.append({
+
+            "configuration": (
+                rsi_condition["name"]
+                +
+                " + "
+                +
+                micro_condition["name"]
+            ),
+
+            "type": "RSI + MICRO",
+
+            "N": n,
+
+            "spikes": spikes,
+
+            "historique": rate,
+
+            "train": train_rate,
+
+            "validation": validation_rate,
+
+            "N_validation": vn,
+
+            "spikes_validation": vs,
+
+            "wilson_validation": wilson_lower(vs, vn)
+
+        })
+
+    result_df = pd.DataFrame(results)
+
+    if result_df.empty:
+        return result_df
+
+    result_df = result_df.sort_values(
+        by=[
+            "wilson_validation",
+            "validation",
+            "N_validation",
+            "N"
+        ],
+        ascending=False
     )
 
-    logging.info("Test automatique des seuils...")
+    return result_df.reset_index(drop=True)
 
-    results = run_tests(pairs)
 
-    # Sauvegarde des données.
-    pairs.to_csv(
-        OUT / "rsi_2bougies_detail.csv",
+# =====================================================
+# SAUVEGARDE
+# =====================================================
+
+def save_results(df, results):
+
+    df.to_csv(
+        f"{OUTPUT_DIR}/dataset_detail.csv",
         index=False
     )
 
     results.to_csv(
-        OUT / "rsi_resultats_complets.csv",
+        f"{OUTPUT_DIR}/classement_complet.csv",
         index=False
     )
 
+    if results.empty:
+        return
+
+    results.head(100).to_csv(
+        f"{OUTPUT_DIR}/top100.csv",
+        index=False
+    )
+
+
+# =====================================================
+# RAPPORT
+# =====================================================
+
+def create_report(df, results):
+
+    total = len(df)
+
+    spikes = int(
+        df["spike"].sum()
+    )
+
+    global_rate = (
+        spikes / total * 100
+        if total else 0
+    )
+
+    lines = [
+
+        "BOOM1000 - ANALYSE COMBINEE RSI + MICRO",
+
+        "=" * 55,
+
+        f"Date : {datetime.now(timezone.utc)}",
+
+        f"Nombre de paires : {total}",
+
+        f"Nombre de spikes : {spikes}",
+
+        f"Taux global : {global_rate:.4f}%",
+
+        f"Configurations retenues : {len(results)}",
+
+        "",
+
+        "TOP 30 CONFIGURATIONS",
+
+        "-" * 55
+
+    ]
+
+    if results.empty:
+
+        lines.append(
+            "Aucune configuration ne respecte les critères."
+        )
+
+    else:
+
+        for _, row in results.head(30).iterrows():
+
+            lines.append(
+
+                f"{row['configuration']} | "
+
+                f"N={row['N']} | "
+
+                f"Spikes={row['spikes']} | "
+
+                f"Historique={row['historique']:.2f}% | "
+
+                f"Train={row['train']:.2f}% | "
+
+                f"Validation={row['validation']:.2f}% | "
+
+                f"N validation={row['N_validation']} | "
+
+                f"Wilson={row['wilson_validation']:.2f}%"
+
+            )
+
+    lines.extend([
+
+        "",
+
+        "IMPORTANT : résultats statistiques, pas des garanties."
+
+    ])
+
+    return "\n".join(lines)
+
+
+# =====================================================
+# MAIN
+# =====================================================
+
+def main():
+
+    print("Chargement des données...")
+
+    df = load_data()
+
+    print("Construction des caractéristiques...")
+
+    dataset = build_dataset(df)
+
+    print("Analyse RSI + microstructure...")
+
+    results = run_analysis(dataset)
+
+    save_results(
+        dataset,
+        results
+    )
+
     report = create_report(
-        results,
-        pairs
-    )
-
-    (OUT / "rapport_rsi.txt").write_text(
-        report,
-        encoding="utf-8"
-    )
-
-    metadata = {
-
-        "symbol": "BOOM1000",
-
-        "timeframe": "M1",
-
-        "candles_before_spike": 2,
-
-        "rsi_periods": PERIODS,
-
-        "thresholds": list(THRESHOLDS),
-
-        "total_pairs": len(pairs),
-
-        "total_spikes": int(
-            pairs["target_spike"].sum()
-        ),
-
-        "configurations_tested": len(results),
-
-        "generated_utc": datetime.now(
-            timezone.utc
-        ).isoformat()
-
-    }
-
-    (OUT / "metadata_rsi.json").write_text(
-        json.dumps(
-            metadata,
-            indent=2
-        ),
-        encoding="utf-8"
+        dataset,
+        results
     )
 
     print(report)
 
-    telegram(report[:3900])
+    with open(
+        f"{OUTPUT_DIR}/rapport.txt",
+        "w",
+        encoding="utf-8"
+    ) as file:
 
-    logging.info("Analyse RSI terminée.")
+        file.write(report)
+
+    metadata = {
+
+        "date": datetime.now(
+            timezone.utc
+        ).isoformat(),
+
+        "candles": len(df),
+
+        "pairs": len(dataset),
+
+        "spikes": int(
+            dataset["spike"].sum()
+        ),
+
+        "configurations": len(results)
+
+    }
+
+    with open(
+        f"{OUTPUT_DIR}/metadata.json",
+        "w"
+    ) as file:
+
+        json.dump(
+            metadata,
+            file,
+            indent=4
+        )
+
+    telegram(report)
+
+    print("\nAnalyse terminée.")
 
 
 if __name__ == "__main__":
+
     main()
