@@ -1,44 +1,54 @@
-name: MARKETaux NEWS TELEGRAM
+name: BOOM1000 M1 Pre-Spike Analysis
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "5 * * * *"
+    inputs:
+      start_date:
+        description: "Date de début UTC"
+        required: true
+        default: "2025-01-01"
+
+      end_date:
+        description: "Date de fin UTC (vide = maintenant)"
+        required: false
+        default: ""
 
 permissions:
-  contents: write
-
-concurrency:
-  group: marketaux-news
-  cancel-in-progress: false
+  contents: read
 
 jobs:
-  monitor:
+  analyze:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+
+    timeout-minutes: 180
 
     steps:
+
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.11"
+          cache: "pip"
 
-      - name: Launch Marketaux bot
-        env:
-          MARKETAUX_API_KEY: ${{ secrets.MARKETAUX_API_KEY }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python -u script.py
-
-      - name: Save news history
+      - name: Install dependencies
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add seen_ids.json
-          if ! git diff --cached --quiet; then
-            git commit -m "Update news history"
-            git push
-          fi
+          python -m pip install --upgrade pip
+          pip install pandas websocket-client
+
+      - name: Download and analyze BOOM1000 M1
+        env:
+          START_DATE: ${{ inputs.start_date }}
+          END_DATE: ${{ inputs.end_date }}
+        run: |
+          python script.py
+
+      - name: Upload CSV results
+        uses: actions/upload-artifact@v4
+        with:
+          name: BOOM1000-M1-Analysis-${{ github.run_number }}
+          path: data/
+          if-no-files-found: error
+          retention-days: 90
