@@ -1,92 +1,120 @@
 import json
 import websocket
+import sys
 
-URL = "wss://ws.derivws.com/websockets/v3?app_id=1089"
+URL = "wss://ws.binaryws.com/websockets/v3?app_id=1089"
+
+
+def recevoir_reponse(ws, req_id):
+    while True:
+        message = json.loads(ws.recv())
+
+        if message.get("error"):
+            raise Exception(message["error"])
+
+        if message.get("req_id") == req_id:
+            return message
+
 
 def main():
+    ws = None
 
-    print("Connexion Deriv V3...")
+    try:
+        print("================================")
+        print(" TEST CONNEXION DERIV BOOM1000")
+        print("================================")
 
-    ws = websocket.create_connection(
-        URL,
-        timeout=60
-    )
+        print("\n1. Connexion au serveur...")
 
-    print("CONNEXION REUSSIE")
+        ws = websocket.create_connection(
+            URL,
+            timeout=30,
+            origin="https://app.deriv.com"
+        )
 
-    # Recherche des symboles
-    ws.send(json.dumps({
-        "active_symbols": "brief",
-        "product_type": "basic",
-        "req_id": 1
-    }))
+        print("CONNEXION REUSSIE !")
 
-    while True:
-        msg = json.loads(ws.recv())
+        # Recherche des symboles
+        print("\n2. Recherche des marchés...")
 
-        if msg.get("error"):
-            raise Exception(msg["error"])
+        ws.send(json.dumps({
+            "active_symbols": "brief",
+            "req_id": 1
+        }))
 
-        if msg.get("req_id") == 1:
-            break
+        response = recevoir_reponse(ws, 1)
 
-    symbols = msg.get("active_symbols", [])
+        symbols = response.get("active_symbols", [])
 
-    print("Nombre de symboles :", len(symbols))
+        print("Nombre de marchés :", len(symbols))
 
-    boom = next(
-        (
-            s for s in symbols
-            if "BOOM1000" in (
-                str(s.get("symbol", "")) +
-                str(s.get("display_name", ""))
-            ).upper().replace(" ", "")
-        ),
-        None
-    )
+        boom = None
 
-    if not boom:
-        print("BOOM1000 INTROUVABLE")
+        for item in symbols:
+            name = str(item.get("display_name", "")).upper()
+            symbol = str(item.get("symbol", "")).upper()
 
-        for s in symbols:
-            if "BOOM" in str(s.get("display_name", "")).upper():
-                print(s)
+            if "BOOM1000" in name or "BOOM1000" in symbol:
+                boom = item
+                break
 
-        return
+        if not boom:
+            print("\nBOOM1000 INTROUVABLE")
 
-    symbol = boom["symbol"]
+            print("\nMarchés BOOM disponibles :")
 
-    print("BOOM1000 TROUVE :", symbol)
+            for item in symbols:
+                if "BOOM" in str(item.get("display_name", "")).upper():
+                    print(item)
 
-    # Historique M1
-    ws.send(json.dumps({
-        "ticks_history": symbol,
-        "end": "latest",
-        "count": 10,
-        "style": "candles",
-        "granularity": 60,
-        "req_id": 2
-    }))
+            return
 
-    while True:
-        msg = json.loads(ws.recv())
+        symbol = boom["symbol"]
 
-        if msg.get("error"):
-            raise Exception(msg["error"])
+        print("\nBOOM1000 TROUVE !")
+        print("Nom :", boom.get("display_name"))
+        print("Symbole :", symbol)
 
-        if msg.get("req_id") == 2:
-            break
+        # Récupération des bougies M1
+        print("\n3. Récupération des bougies M1...")
 
-    candles = msg.get("candles", [])
+        ws.send(json.dumps({
+            "ticks_history": symbol,
+            "end": "latest",
+            "count": 10,
+            "style": "candles",
+            "granularity": 60,
+            "req_id": 2
+        }))
 
-    print("BOUGIES M1 :", len(candles))
+        response = recevoir_reponse(ws, 2)
 
-    for candle in candles:
-        print(candle)
+        candles = response.get("candles", [])
 
-    print("TEST TERMINE")
+        print("\nBOUGIES RECUES :", len(candles))
 
-    ws.close()
+        for i, candle in enumerate(candles, 1):
+            print(f"\nBOUGIE {i}")
+            print("Heure :", candle.get("epoch"))
+            print("Open :", candle.get("open"))
+            print("High :", candle.get("high"))
+            print("Low :", candle.get("low"))
+            print("Close :", candle.get("close"))
+
+        print("\n================================")
+        print("TEST TERMINE AVEC SUCCES")
+        print("================================")
+
+    except websocket.WebSocketBadStatusException as e:
+        print("\nERREUR DE CONNEXION WEBSOCKET")
+        print(e)
+
+    except Exception as e:
+        print("\nERREUR :", str(e))
+
+    finally:
+        if ws:
+            ws.close()
 
 
 if __name__ == "__main__":
