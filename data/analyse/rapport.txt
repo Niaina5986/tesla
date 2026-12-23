@@ -1,64 +1,64 @@
 🔬 BOOM1000 — ANALYSE MICROSCOPIQUE
 
-🕒 Actualisation : 2026-12-23 06:48 UTC
-📚 Bougies M1 : 20,970
-⚡ Ticks enregistrés : 56,000
-📊 Paires analysées : 20,968
+🕒 Actualisation : 2026-12-23 14:34 UTC
+📚 Bougies M1 : 21,434
+⚡ Ticks enregistrés : 58,000
+📊 Paires analysées : 21,432
 
 SPIKES
-🟢 Spikes détectés : 1,101
-📈 Taux global : 5.25%
+🟢 Spikes détectés : 1,121
+📈 Taux global : 5.23%
 
 COUVERTURE TICKS
-Minutes avec ticks pour la bougie -1 : 935
+Minutes avec ticks pour la bougie -1 : 969
 
 DERNIÈRE BOUGIE
-Open : 16837.335
-High : 16837.335
-Low : 16836.369
-Close : 16836.369
-Amplitude : 0.9660000000003492
+Open : 16691.955
+High : 16691.955
+Low : 16690.988
+Close : 16690.988
+Amplitude : 0.967000000000553
 
 MEILLEURES CONFIGURATIONS
 • VERT_VERT_GRAND_GRAND_FAIBLE_FAIBLE_DIMINUTION
   Occurrences : 32
   Spikes : 4
   Taux : 12.50%
-  Écart baseline : +7.25 points
+  Écart baseline : +7.27 points
 • VERT_VERT_GRAND_GRAND_FAIBLE_FAIBLE_EXPANSION
   Occurrences : 21
   Spikes : 2
   Taux : 9.52%
-  Écart baseline : +4.27 points
+  Écart baseline : +4.29 points
 • ROUGE_VERT_GRAND_GRAND_FAIBLE_FAIBLE_EXPANSION
-  Occurrences : 1013
-  Spikes : 68
-  Taux : 6.71%
+  Occurrences : 1031
+  Spikes : 69
+  Taux : 6.69%
   Écart baseline : +1.46 points
 • VERT_ROUGE_GRAND_GRAND_MOYENNE_FAIBLE_COMPRESSION
-  Occurrences : 50
+  Occurrences : 52
   Spikes : 3
-  Taux : 6.00%
-  Écart baseline : +0.75 points
+  Taux : 5.77%
+  Écart baseline : +0.54 points
 • ROUGE_ROUGE_GRAND_GRAND_FAIBLE_FAIBLE_STABLE
-  Occurrences : 9370
-  Spikes : 511
-  Taux : 5.45%
-  Écart baseline : +0.20 points
+  Occurrences : 9587
+  Spikes : 524
+  Taux : 5.47%
+  Écart baseline : +0.24 points
 
 VALIDATION CHRONOLOGIQUE
 • VERT_VERT_GRAND_GRAND_FAIBLE_FAIBLE_DIMINUTION
-  Entraînement : 10.00%
-  Test futur : 16.67%
-  Cas test : 12
+  Entraînement : 9.52%
+  Test futur : 18.18%
+  Cas test : 11
 • ROUGE_VERT_GRAND_GRAND_FAIBLE_FAIBLE_EXPANSION
-  Entraînement : 6.68%
-  Test futur : 6.79%
-  Cas test : 324
+  Entraînement : 6.84%
+  Test futur : 6.38%
+  Cas test : 329
 • ROUGE_ROUGE_GRAND_GRAND_FAIBLE_FAIBLE_STABLE
-  Entraînement : 5.24%
-  Test futur : 5.94%
-  Cas test : 2826
+  Entraînement : 5.20%
+  Test futur : 6.09%
+  Cas test : 2889
 
 ℹ️ Analyse statistique historique, pas une prédiction garantie.
 Les ticks ne sont interprétables que sur les minutes réellement couvertes.
