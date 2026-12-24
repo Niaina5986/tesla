@@ -1,9 +1,9 @@
 {
   "symbol": "BOOM1000",
   "timeframe": "M1",
-  "candles": 21779,
-  "ticks": 60000,
-  "pairs": 21777,
-  "spikes": 1141,
-  "generated_at": "2026-12-23T20:12:07.927809+00:00"
+  "candles": 22019,
+  "ticks": 62000,
+  "pairs": 22017,
+  "spikes": 1155,
+  "generated_at": "2026-12-24T00:20:44.717956+00:00"
 }
