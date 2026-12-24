@@ -16,12 +16,13 @@ import websocket
 DERIV_WS = "wss://api.derivws.com/trading/v1/options/ws/public"
 
 TICK_LIMIT = 5000
+MAX_TICKS = 100000
+K_NEIGHBORS = 25
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 DATA_DIR = "data"
-
 TICK_FILE = f"{DATA_DIR}/boom1000_ticks.csv"
 STATE_FILE = "telegram_state.json"
 
@@ -29,30 +30,27 @@ os.makedirs(DATA_DIR, exist_ok=True)
 
 
 # ==========================================
-# TELEGRAM API
+# TELEGRAM
 # ==========================================
 
 def telegram(method, data):
 
     if not BOT_TOKEN:
-        raise Exception("TELEGRAM_BOT_TOKEN manquant")
+        raise Exception("Token Telegram manquant")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
 
-    body = json.dumps(data).encode()
-
     request = urllib.request.Request(
         url,
-        data=body,
+        data=json.dumps(data).encode(),
         headers={"Content-Type": "application/json"}
     )
 
     with urllib.request.urlopen(request, timeout=30) as response:
-
         result = json.loads(response.read())
 
     if not result.get("ok"):
-        raise Exception(f"Telegram error: {result}")
+        raise Exception(f"Telegram : {result}")
 
     return result
 
@@ -68,13 +66,9 @@ def send_message(message):
 def create_button():
 
     telegram("sendMessage", {
-
         "chat_id": CHAT_ID,
-
-        "text": "🔬 BOOM1000 M1",
-
+        "text": "🔬 BOOM1000 M1 - Analyse microscopique",
         "reply_markup": {
-
             "inline_keyboard": [[
                 {
                     "text": "🔬 ANALYSE",
@@ -109,7 +103,7 @@ def save_state(state):
 # DERIV CONNECTION
 # ==========================================
 
-def deriv_request(payload):
+def deriv_request(payload, expected_type):
 
     ws = websocket.create_connection(
         DERIV_WS,
@@ -124,18 +118,21 @@ def deriv_request(payload):
 
         while time.time() < deadline:
 
-            response = json.loads(ws.recv())
+            raw = ws.recv()
+
+            response = json.loads(raw)
 
             if response.get("error"):
-                raise Exception(response["error"])
+                raise Exception(
+                    f"Deriv API : {response['error']}"
+                )
 
-            if response.get("msg_type") == "active_symbols":
-                return response["active_symbols"]
+            if response.get("msg_type") == expected_type:
+                return response
 
-            if response.get("msg_type") == "history":
-                return response["history"]
-
-        raise TimeoutError("Deriv timeout")
+        raise TimeoutError(
+            f"Réponse Deriv absente : {expected_type}"
+        )
 
     finally:
 
@@ -143,37 +140,77 @@ def deriv_request(payload):
 
 
 # ==========================================
-# FIND BOOM1000 SYMBOL
+# FIND BOOM1000
 # ==========================================
 
 def get_symbol():
 
-    print("Recherche BOOM1000...")
+    print("Recherche des marchés Deriv...")
 
-    symbols = deriv_request({
+    response = deriv_request(
+        {
+            "active_symbols": "brief",
+            "req_id": 1
+        },
+        "active_symbols"
+    )
 
-        "active_symbols": "brief",
+    symbols = response.get("active_symbols", [])
 
-        "req_id": 1
+    print("Marchés reçus :", len(symbols))
 
-    })
+    candidates = []
 
     for item in symbols:
 
-        symbol = item.get("symbol", "")
+        symbol = str(
+            item.get("underlying_symbol", "")
+        )
 
-        name = item.get("display_name", "")
+        name = str(
+            item.get("underlying_symbol_name", "")
+        )
+
+        normalized_symbol = symbol.upper().replace(" ", "")
+        normalized_name = name.upper().replace(" ", "")
 
         if (
-            "BOOM1000" in symbol.upper()
-            or "BOOM 1000" in name.upper()
+            "BOOM1000" in normalized_symbol
+            or "BOOM1000" in normalized_name
         ):
 
-            print("BOOM1000 trouvé :", symbol)
+            candidates.append(item)
 
-            return symbol
+    if not candidates:
 
-    raise Exception("BOOM1000 introuvable")
+        print("Aucun BOOM1000 trouvé.")
+
+        print("Symboles disponibles :")
+
+        for item in symbols:
+
+            print(
+                item.get("underlying_symbol"),
+                item.get("underlying_symbol_name")
+            )
+
+        raise Exception(
+            "BOOM1000 introuvable dans active_symbols"
+        )
+
+    for item in candidates:
+
+        symbol = item["underlying_symbol"]
+
+        print(
+            "Marché trouvé :",
+            symbol,
+            item.get("underlying_symbol_name")
+        )
+
+        return symbol
+
+    raise Exception("Impossible de sélectionner BOOM1000")
 
 
 # ==========================================
@@ -184,40 +221,39 @@ def get_ticks():
 
     symbol = get_symbol()
 
-    print("Téléchargement des ticks...")
+    print("Téléchargement des ticks :", symbol)
 
-    history = deriv_request({
+    response = deriv_request(
+        {
+            "ticks_history": symbol,
+            "count": TICK_LIMIT,
+            "end": "latest",
+            "style": "ticks",
+            "req_id": 2
+        },
+        "history"
+    )
 
-        "ticks_history": symbol,
+    history = response.get("history", {})
 
-        "count": TICK_LIMIT,
+    times = history.get("times", [])
+    prices = history.get("prices", [])
 
-        "end": "latest",
-
-        "style": "ticks",
-
-        "req_id": 2
-
-    })
+    if not times or not prices:
+        raise Exception("Historique Deriv vide")
 
     ticks = [
-
-        (int(timestamp), float(price))
-
-        for timestamp, price in zip(
-            history["times"],
-            history["prices"]
-        )
-
+        (int(t), float(p))
+        for t, p in zip(times, prices)
     ]
 
-    print("Ticks reçus :", len(ticks))
+    print("Ticks téléchargés :", len(ticks))
 
     return ticks
 
 
 # ==========================================
-# SAVE HISTORICAL DATA
+# SAVE TICKS
 # ==========================================
 
 def save_ticks(new_ticks):
@@ -226,7 +262,7 @@ def save_ticks(new_ticks):
 
     if os.path.exists(TICK_FILE):
 
-        with open(TICK_FILE) as f:
+        with open(TICK_FILE, newline="") as f:
 
             reader = csv.DictReader(f)
 
@@ -238,7 +274,7 @@ def save_ticks(new_ticks):
 
         old[timestamp] = price
 
-    ordered = sorted(old.items())[-100000:]
+    ordered = sorted(old.items())[-MAX_TICKS:]
 
     with open(TICK_FILE, "w", newline="") as f:
 
@@ -248,7 +284,7 @@ def save_ticks(new_ticks):
 
         writer.writerows(ordered)
 
-    print("Historique sauvegardé :", len(ordered))
+    print("Ticks sauvegardés :", len(ordered))
 
 
 # ==========================================
@@ -259,21 +295,18 @@ def load_ticks():
 
     ticks = []
 
-    with open(TICK_FILE) as f:
+    with open(TICK_FILE, newline="") as f:
 
         reader = csv.DictReader(f)
 
         for row in reader:
 
             ticks.append((
-
                 int(row["time"]),
-
                 float(row["price"])
-
             ))
 
-    return ticks
+    return sorted(ticks)
 
 
 # ==========================================
@@ -295,6 +328,8 @@ def build_candles(ticks):
     current_minute = int(time.time()) // 60
 
     for minute in sorted(grouped):
+
+        # Ne pas utiliser la bougie incomplète
 
         if minute >= current_minute:
             continue
@@ -330,11 +365,8 @@ def calculate_rsi(values, period):
         return 50.0
 
     changes = [
-
         values[i] - values[i - 1]
-
         for i in range(1, len(values))
-
     ]
 
     recent = changes[-period:]
@@ -362,11 +394,8 @@ def calculate_rsi(values, period):
 def extract_features(candle, previous_closes):
 
     o = candle["open"]
-
     h = candle["high"]
-
     l = candle["low"]
-
     c = candle["close"]
 
     ticks = candle["ticks"]
@@ -375,16 +404,13 @@ def extract_features(candle, previous_closes):
 
     body = abs(c - o)
 
-    upper = h - max(o, c)
+    upper_wick = h - max(o, c)
 
-    lower = min(o, c) - l
+    lower_wick = min(o, c) - l
 
     changes = [
-
         ticks[i] - ticks[i - 1]
-
         for i in range(1, len(ticks))
-
     ]
 
     total = max(len(changes), 1)
@@ -394,23 +420,17 @@ def extract_features(candle, previous_closes):
     down = sum(x < 0 for x in changes)
 
     reversals = sum(
-
         changes[i] * changes[i - 1] < 0
-
         for i in range(1, len(changes))
-
     )
 
     path = sum(abs(x) for x in changes)
 
-    net = abs(ticks[-1] - ticks[0])
+    net = abs(ticks[-1] - ticks[0]) if ticks else 0
 
     volatility = (
-
         statistics.pstdev(changes)
-
         if len(changes) > 1 else 0
-
     )
 
     avg_move = sum(abs(x) for x in changes) / total
@@ -419,9 +439,9 @@ def extract_features(candle, previous_closes):
 
         body / amplitude,
 
-        upper / amplitude,
+        upper_wick / amplitude,
 
-        lower / amplitude,
+        lower_wick / amplitude,
 
         (c - l) / amplitude,
 
@@ -463,41 +483,29 @@ def normalize(dataset, target):
     columns = list(zip(*dataset))
 
     means = [
-
         statistics.mean(column)
-
         for column in columns
-
     ]
 
     deviations = [
-
         statistics.pstdev(column) or 1
-
         for column in columns
-
     ]
 
     def transform(row):
 
         return [
-
             (x - mean) / deviation
-
             for x, mean, deviation in zip(
                 row,
                 means,
                 deviations
             )
-
         ]
 
     return (
-
         [transform(row) for row in dataset],
-
         transform(target)
-
     )
 
 
@@ -516,31 +524,28 @@ def predict_next(candles):
     labels = []
 
     closes = [
-
         candle["close"]
-
         for candle in candles
-
     ]
 
     for i in range(10, len(candles) - 1):
 
         vector = extract_features(
-
             candles[i],
-
             closes[:i + 1]
-
         )
 
-        next_close = candles[i + 1]["close"]
+        next_candle = candles[i + 1]
 
-        current_close = candles[i]["close"]
+        # Direction réelle de la prochaine bougie :
+        # haussière ou baissière
 
-        if next_close == current_close:
+        if next_candle["close"] == next_candle["open"]:
             continue
 
-        label = int(next_close > current_close)
+        label = int(
+            next_candle["close"] > next_candle["open"]
+        )
 
         features.append(vector)
 
@@ -548,24 +553,18 @@ def predict_next(candles):
 
     if len(features) < 30:
 
-        raise Exception("Données historiques insuffisantes")
+        raise Exception("Pas assez de données pour KNN")
 
     last = candles[-1]
 
     target = extract_features(
-
         last,
-
         closes
-
     )
 
     normalized, target = normalize(
-
         features,
-
         target
-
     )
 
     distances = []
@@ -573,34 +572,29 @@ def predict_next(candles):
     for row, label in zip(normalized, labels):
 
         distance = math.sqrt(
-
             sum(
-
                 (a - b) ** 2
-
                 for a, b in zip(row, target)
-
             )
-
         )
 
         distances.append((distance, label))
 
-    nearest = sorted(distances)[:25]
+    nearest = sorted(distances)[:K_NEIGHBORS]
 
     votes_up = sum(
-
-        label
-
-        for _, label in nearest
-
+        label for _, label in nearest
     )
 
     votes_down = len(nearest) - votes_up
 
-    print("Votes UP :", votes_up)
+    print("Échantillons :", len(features))
 
-    print("Votes DOWN :", votes_down)
+    print("Voisins analysés :", len(nearest))
+
+    print("Votes haussiers :", votes_up)
+
+    print("Votes baissiers :", votes_down)
 
     if votes_up == votes_down:
 
@@ -614,32 +608,36 @@ def predict_next(candles):
 
 
 # ==========================================
-# MAIN ANALYSIS
+# ANALYSE
 # ==========================================
 
 def analyze():
 
-    print("ANALYSE BOOM1000 M1")
+    print("Début analyse BOOM1000...")
 
     ticks = load_ticks()
 
     candles = build_candles(ticks)
 
-    print("Bougies disponibles :", len(candles))
+    print("Ticks :", len(ticks))
+
+    print("Bougies M1 :", len(candles))
 
     if len(candles) < 80:
 
-        raise Exception("Pas assez de bougies M1")
+        raise Exception("80 bougies M1 minimum nécessaires")
 
     direction = predict_next(candles)
 
-    print("PREDICTION :", direction)
+    print("PRÉDICTION :", direction)
+
+    # Telegram reçoit uniquement la flèche
 
     send_message(direction)
 
 
 # ==========================================
-# TELEGRAM UPDATES
+# PROCESS TELEGRAM CALLBACKS
 # ==========================================
 
 def process_updates():
@@ -665,22 +663,20 @@ def process_updates():
         if not callback:
             continue
 
-        chat = str(
-
-            callback["message"]["chat"]["id"]
-
-        )
-
         telegram("answerCallbackQuery", {
 
             "callback_query_id": callback["id"]
 
         })
 
+        chat = str(
+            callback["message"]["chat"]["id"]
+        )
+
         if chat != str(CHAT_ID):
             continue
 
-        if callback["data"] == "analyse":
+        if callback.get("data") == "analyse":
 
             try:
 
@@ -688,7 +684,7 @@ def process_updates():
 
             except Exception as error:
 
-                print("ANALYSIS ERROR:", error)
+                print("ERREUR ANALYSE :", error)
 
                 send_message("⚠️")
 
@@ -696,20 +692,22 @@ def process_updates():
 
 
 # ==========================================
-# MAIN WORKER
+# MAIN
 # ==========================================
 
 def main():
 
-    print("==============================")
+    print("================================")
 
     print("BOOM1000 MICROSCOPIC BOT")
 
-    print("==============================")
+    print("================================")
 
     if not BOT_TOKEN or not CHAT_ID:
 
-        raise Exception("Configuration Telegram manquante")
+        raise Exception("Secrets Telegram manquants")
+
+    # Récupération des données Deriv
 
     ticks = get_ticks()
 
@@ -717,15 +715,21 @@ def main():
 
         raise Exception("Aucun tick reçu")
 
+    # Sauvegarde historique
+
     save_ticks(ticks)
+
+    # Création du bouton initial
 
     if not os.path.exists(STATE_FILE):
 
         create_button()
 
+    # Lecture des demandes Telegram
+
     process_updates()
 
-    print("WORKER FINISHED")
+    print("WORKER TERMINÉ")
 
 
 if __name__ == "__main__":
