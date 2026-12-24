@@ -5,73 +5,89 @@ import time
 import math
 import statistics
 import urllib.request
-import urllib.parse
 from collections import defaultdict
 
 import websocket
 
-# =====================================
+# ==========================================
 # CONFIGURATION
-# =====================================
+# ==========================================
 
 DERIV_WS = "wss://api.derivws.com/trading/v1/options/ws/public"
 
-SYMBOL = "BOOM1000"
 TICK_LIMIT = 5000
 
 BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 DATA_DIR = "data"
+
 TICK_FILE = f"{DATA_DIR}/boom1000_ticks.csv"
 STATE_FILE = "telegram_state.json"
 
 os.makedirs(DATA_DIR, exist_ok=True)
 
 
-# =====================================
-# TELEGRAM
-# =====================================
+# ==========================================
+# TELEGRAM API
+# ==========================================
 
 def telegram(method, data):
+
+    if not BOT_TOKEN:
+        raise Exception("TELEGRAM_BOT_TOKEN manquant")
 
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
 
     body = json.dumps(data).encode()
 
-    req = urllib.request.Request(
+    request = urllib.request.Request(
         url,
         data=body,
         headers={"Content-Type": "application/json"}
     )
 
-    with urllib.request.urlopen(req, timeout=30) as r:
-        return json.loads(r.read())
+    with urllib.request.urlopen(request, timeout=30) as response:
+
+        result = json.loads(response.read())
+
+    if not result.get("ok"):
+        raise Exception(f"Telegram error: {result}")
+
+    return result
 
 
-def send_message(text):
+def send_message(message):
 
     telegram("sendMessage", {
         "chat_id": CHAT_ID,
-        "text": text
+        "text": message
     })
 
 
 def create_button():
 
     telegram("sendMessage", {
+
         "chat_id": CHAT_ID,
-        "text": "🔬 BOOM1000 M1 — MICROSCOPE",
+
+        "text": "🔬 BOOM1000 M1",
+
         "reply_markup": {
-            "inline_keyboard": [
-                [{
+
+            "inline_keyboard": [[
+                {
                     "text": "🔬 ANALYSE",
                     "callback_data": "analyse"
-                }]
-            ]
+                }
+            ]]
         }
     })
 
+
+# ==========================================
+# TELEGRAM STATE
+# ==========================================
 
 def load_state():
 
@@ -89,9 +105,9 @@ def save_state(state):
         json.dump(state, f)
 
 
-# =====================================
-# DERIV API
-# =====================================
+# ==========================================
+# DERIV CONNECTION
+# ==========================================
 
 def deriv_request(payload):
 
@@ -113,24 +129,33 @@ def deriv_request(payload):
             if response.get("error"):
                 raise Exception(response["error"])
 
-            if response.get("msg_type") == "history":
-                return response["history"]
-
             if response.get("msg_type") == "active_symbols":
                 return response["active_symbols"]
 
-        raise TimeoutError("Deriv API timeout")
+            if response.get("msg_type") == "history":
+                return response["history"]
+
+        raise TimeoutError("Deriv timeout")
 
     finally:
+
         ws.close()
 
 
+# ==========================================
+# FIND BOOM1000 SYMBOL
+# ==========================================
+
 def get_symbol():
 
+    print("Recherche BOOM1000...")
+
     symbols = deriv_request({
+
         "active_symbols": "brief",
-        "product_type": "basic",
+
         "req_id": 1
+
     })
 
     for item in symbols:
@@ -143,35 +168,57 @@ def get_symbol():
             "BOOM1000" in symbol.upper()
             or "BOOM 1000" in name.upper()
         ):
+
+            print("BOOM1000 trouvé :", symbol)
+
             return symbol
 
     raise Exception("BOOM1000 introuvable")
 
 
+# ==========================================
+# DOWNLOAD TICKS
+# ==========================================
+
 def get_ticks():
 
     symbol = get_symbol()
 
+    print("Téléchargement des ticks...")
+
     history = deriv_request({
+
         "ticks_history": symbol,
+
         "count": TICK_LIMIT,
+
         "end": "latest",
+
         "style": "ticks",
+
         "req_id": 2
+
     })
 
-    return [
-        (int(t), float(p))
-        for t, p in zip(
+    ticks = [
+
+        (int(timestamp), float(price))
+
+        for timestamp, price in zip(
             history["times"],
             history["prices"]
         )
+
     ]
 
+    print("Ticks reçus :", len(ticks))
 
-# =====================================
-# STOCKAGE HISTORIQUE
-# =====================================
+    return ticks
+
+
+# ==========================================
+# SAVE HISTORICAL DATA
+# ==========================================
 
 def save_ticks(new_ticks):
 
@@ -185,15 +232,11 @@ def save_ticks(new_ticks):
 
             for row in reader:
 
-                key = int(row["time"])
-
-                old[key] = float(row["price"])
+                old[int(row["time"])] = float(row["price"])
 
     for timestamp, price in new_ticks:
 
         old[timestamp] = price
-
-    # Conservation des 100 000 derniers ticks
 
     ordered = sorted(old.items())[-100000:]
 
@@ -205,6 +248,12 @@ def save_ticks(new_ticks):
 
         writer.writerows(ordered)
 
+    print("Historique sauvegardé :", len(ordered))
+
+
+# ==========================================
+# LOAD TICKS
+# ==========================================
 
 def load_ticks():
 
@@ -217,16 +266,19 @@ def load_ticks():
         for row in reader:
 
             ticks.append((
+
                 int(row["time"]),
+
                 float(row["price"])
+
             ))
 
     return ticks
 
 
-# =====================================
-# CONSTRUCTION BOUGIES M1
-# =====================================
+# ==========================================
+# BUILD M1 CANDLES
+# ==========================================
 
 def build_candles(ticks):
 
@@ -244,15 +296,10 @@ def build_candles(ticks):
 
     for minute in sorted(grouped):
 
-        # Ne jamais analyser une bougie incomplète
-
         if minute >= current_minute:
             continue
 
         prices = grouped[minute]
-
-        if not prices:
-            continue
 
         candles.append({
 
@@ -273,47 +320,44 @@ def build_candles(ticks):
     return candles
 
 
-# =====================================
+# ==========================================
 # RSI
-# =====================================
+# ==========================================
 
 def calculate_rsi(values, period):
 
     if len(values) < period + 1:
-        return 50
+        return 50.0
 
     changes = [
-        values[i] - values[i-1]
+
+        values[i] - values[i - 1]
+
         for i in range(1, len(values))
+
     ]
 
     recent = changes[-period:]
 
-    gains = [
-        max(x, 0)
-        for x in recent
-    ]
+    gains = [max(x, 0) for x in recent]
 
-    losses = [
-        abs(min(x, 0))
-        for x in recent
-    ]
+    losses = [abs(min(x, 0)) for x in recent]
 
     avg_gain = sum(gains) / period
 
     avg_loss = sum(losses) / period
 
     if avg_loss == 0:
-        return 100
+        return 100.0
 
     rs = avg_gain / avg_loss
 
     return 100 - (100 / (1 + rs))
 
 
-# =====================================
-# MICROSCOPIE COMPLETE
-# =====================================
+# ==========================================
+# MICROSCOPIC FEATURES
+# ==========================================
 
 def extract_features(candle, previous_closes):
 
@@ -336,19 +380,25 @@ def extract_features(candle, previous_closes):
     lower = min(o, c) - l
 
     changes = [
-        ticks[i] - ticks[i-1]
+
+        ticks[i] - ticks[i - 1]
+
         for i in range(1, len(ticks))
+
     ]
+
+    total = max(len(changes), 1)
 
     up = sum(x > 0 for x in changes)
 
     down = sum(x < 0 for x in changes)
 
-    total = max(len(changes), 1)
-
     reversals = sum(
-        changes[i] * changes[i-1] < 0
+
+        changes[i] * changes[i - 1] < 0
+
         for i in range(1, len(changes))
+
     )
 
     path = sum(abs(x) for x in changes)
@@ -356,13 +406,14 @@ def extract_features(candle, previous_closes):
     net = abs(ticks[-1] - ticks[0])
 
     volatility = (
+
         statistics.pstdev(changes)
+
         if len(changes) > 1 else 0
+
     )
 
-    avg_move = (
-        sum(abs(x) for x in changes) / total
-    )
+    avg_move = sum(abs(x) for x in changes) / total
 
     return [
 
@@ -394,6 +445,8 @@ def extract_features(candle, previous_closes):
 
         calculate_rsi(previous_closes, 3),
 
+        calculate_rsi(previous_closes, 4),
+
         calculate_rsi(previous_closes, 5),
 
         (c - o) / amplitude
@@ -401,94 +454,118 @@ def extract_features(candle, previous_closes):
     ]
 
 
-# =====================================
-# NORMALISATION
-# =====================================
+# ==========================================
+# NORMALIZATION
+# ==========================================
 
 def normalize(dataset, target):
 
     columns = list(zip(*dataset))
 
     means = [
-        statistics.mean(col)
-        for col in columns
+
+        statistics.mean(column)
+
+        for column in columns
+
     ]
 
     deviations = [
-        statistics.pstdev(col) or 1
-        for col in columns
+
+        statistics.pstdev(column) or 1
+
+        for column in columns
+
     ]
 
     def transform(row):
 
         return [
-            (x - m) / d
-            for x, m, d in zip(
-                row, means, deviations
+
+            (x - mean) / deviation
+
+            for x, mean, deviation in zip(
+                row,
+                means,
+                deviations
             )
+
         ]
 
     return (
-        [transform(x) for x in dataset],
+
+        [transform(row) for row in dataset],
+
         transform(target)
+
     )
 
 
-# =====================================
-# PREDICTION KNN
-# =====================================
+# ==========================================
+# KNN PREDICTION
+# ==========================================
 
 def predict_next(candles):
 
     if len(candles) < 80:
 
-        raise Exception(
-            "Historique insuffisant pour analyser"
-        )
+        raise Exception("Historique insuffisant")
 
     features = []
 
     labels = []
 
-    closes = []
+    closes = [
 
-    for i, candle in enumerate(candles):
+        candle["close"]
 
-        closes.append(candle["close"])
+        for candle in candles
 
-        if i < 10:
-            continue
+    ]
+
+    for i in range(10, len(candles) - 1):
 
         vector = extract_features(
-            candle,
-            closes[:-1]
+
+            candles[i],
+
+            closes[:i + 1]
+
         )
 
-        if i + 1 < len(candles):
+        next_close = candles[i + 1]["close"]
 
-            next_close = candles[i+1]["close"]
+        current_close = candles[i]["close"]
 
-            label = int(
-                next_close > candle["close"]
-            )
+        if next_close == current_close:
+            continue
 
-            features.append(vector)
+        label = int(next_close > current_close)
 
-            labels.append(label)
+        features.append(vector)
 
-    # Dernière bougie terminée
+        labels.append(label)
+
+    if len(features) < 30:
+
+        raise Exception("Données historiques insuffisantes")
 
     last = candles[-1]
 
     target = extract_features(
+
         last,
-        [x["close"] for x in candles[:-1]]
-        + [last["close"]]
+
+        closes
+
     )
 
     normalized, target = normalize(
+
         features,
+
         target
+
     )
 
     distances = []
@@ -496,10 +573,15 @@ def predict_next(candles):
     for row, label in zip(normalized, labels):
 
         distance = math.sqrt(
+
             sum(
-                (a-b)**2
+
+                (a - b) ** 2
+
                 for a, b in zip(row, target)
+
             )
+
         )
 
         distances.append((distance, label))
@@ -507,32 +589,58 @@ def predict_next(candles):
     nearest = sorted(distances)[:25]
 
     votes_up = sum(
-        label for _, label in nearest
+
+        label
+
+        for _, label in nearest
+
     )
 
     votes_down = len(nearest) - votes_up
 
-    return "⬆️" if votes_up > votes_down else "⬇️"
+    print("Votes UP :", votes_up)
+
+    print("Votes DOWN :", votes_down)
+
+    if votes_up == votes_down:
+
+        raise Exception("Signal incertain")
+
+    if votes_up > votes_down:
+
+        return "⬆️"
+
+    return "⬇️"
 
 
-# =====================================
-# ANALYSE
-# =====================================
+# ==========================================
+# MAIN ANALYSIS
+# ==========================================
 
 def analyze():
+
+    print("ANALYSE BOOM1000 M1")
 
     ticks = load_ticks()
 
     candles = build_candles(ticks)
 
+    print("Bougies disponibles :", len(candles))
+
+    if len(candles) < 80:
+
+        raise Exception("Pas assez de bougies M1")
+
     direction = predict_next(candles)
+
+    print("PREDICTION :", direction)
 
     send_message(direction)
 
 
-# =====================================
-# TELEGRAM CALLBACK
-# =====================================
+# ==========================================
+# TELEGRAM UPDATES
+# ==========================================
 
 def process_updates():
 
@@ -558,7 +666,9 @@ def process_updates():
             continue
 
         chat = str(
+
             callback["message"]["chat"]["id"]
+
         )
 
         telegram("answerCallbackQuery", {
@@ -573,30 +683,41 @@ def process_updates():
         if callback["data"] == "analyse":
 
             try:
+
                 analyze()
 
-            except Exception as e:
+            except Exception as error:
 
-                print("ANALYSIS ERROR:", e)
+                print("ANALYSIS ERROR:", error)
 
-                send_message("⚠️ Données insuffisantes")
+                send_message("⚠️")
 
     save_state(state)
 
 
-# =====================================
-# MAIN
-# =====================================
+# ==========================================
+# MAIN WORKER
+# ==========================================
 
 def main():
 
-    print("BOOM1000 MICROSCOPE START")
+    print("==============================")
+
+    print("BOOM1000 MICROSCOPIC BOT")
+
+    print("==============================")
+
+    if not BOT_TOKEN or not CHAT_ID:
+
+        raise Exception("Configuration Telegram manquante")
 
     ticks = get_ticks()
 
-    save_ticks(ticks)
+    if not ticks:
 
-    print("Ticks enregistrés:", len(ticks))
+        raise Exception("Aucun tick reçu")
+
+    save_ticks(ticks)
 
     if not os.path.exists(STATE_FILE):
 
@@ -604,8 +725,9 @@ def main():
 
     process_updates()
 
-    print("BOT WORKER FINISHED")
+    print("WORKER FINISHED")
 
 
 if __name__ == "__main__":
+
     main()
